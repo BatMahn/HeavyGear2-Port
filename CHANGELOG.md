@@ -5,6 +5,20 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## 0.30.1 - 2026-11-30
+
+- Campaign progress is saved when a mission succeeds, including its alternate destination. Leaving the debrief
+  preserves the next mission, and existing save records still load.
+- Multiplayer stays active while a player opens the pause menu. Respawn restores the configured loadout and
+  ammunition, prefers dry ground away from damaging terrain, and moves the gear before damage is checked.
+- Soundtrack cues play in the requested order even when an earlier track is still decoding. Cued tracks loop
+  without gaps, and single-player mission audio resumes after unpausing.
+- Modifier bindings work with mouse buttons and Right Shift. Clearing all bindings survives a restart, and a
+  rebound pause key also resumes the mission.
+- First-run folder selection handles mixed-case archive names and checks for both archive files. Missions report
+  missing or unreadable terrain before play, and the asset checker includes suffixed mission IDs like `S2J`.
+- Direct mission launch uses the title from its matching briefing.
+
 ## 0.30.0 - 2026-11-21
 
 A third review pass, mostly finishing what the last one left open. Addresses are in docs/FORMATS.md.

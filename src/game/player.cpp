@@ -139,13 +139,22 @@ bool Player::knockedDown() const {
     return false;
 }
 
-void Player::revive() {
+void Player::revive(const Vec3& spawn) {
+    teleport(spawn);
     crippled_ = crippleWant_ = false, impact_ = 0;
-    dead_ = false, speed_ = 0, strafe_ = 0, vy_ = 0, yawRate_ = 0, thrust_ = 0, air_ = false, skateReq_ = false;
+    dead_ = false, speed_ = 0, strafe_ = 0, yawRate_ = 0, thrust_ = 0, skateReq_ = false;
+    pitch_ = roll_ = pitchRate_ = rollRate_ = 0;
+    twist = legs_ = 0;
     reactSet_ = -1;
-    if (scene_ && object_ >= 0) scene_->setObjectOverlay(object_, -1, 0, "");
     resolveStates();
     frame_ = 0;
+    if (scene_ && object_ >= 0) {
+        scene_->clearDamage(object_);
+        scene_->setObjectOverlay(object_, -1, 0, "");
+        scene_->setObjectTwist(object_, 0);
+        // Combat reads the scene pose later this frame, including for lava and water damage.
+        scene_->setObjectPose(object_, pos_, yaw_, set_, frame_);
+    }
 }
 
 void Player::die() {

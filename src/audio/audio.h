@@ -33,13 +33,15 @@ public:
     void stopLoop(int handle);
     void update();
     bool ok() const { return stream_ != nullptr; }
-    float masterVolume = 0.8f;
+    std::atomic<float> masterVolume{0.8f};
     float musicVolume = 0.5f;
-    float effectsVolume = 1.f, dialogVolume = 1.f;  // scale effects / loops and speech
+    float effectsVolume = 1.f;
+    std::atomic<float> dialogVolume{1.f};
     int soundDetail = 2;  // the original's sound setting: 0 low, 1 medium, 2 high (channel voice counts)
     // Raw PCM (any SDL format) played once as dialog (briefing audio). Replaces playing dialog.
     bool playPcm(const SDL_AudioSpec& spec, const uint8_t* data, size_t bytes, float volume = 1.f);
     bool dialogPlaying();
+    void pauseEffects(bool paused) { effectsPaused_ = paused; }
     void stopAll();  // everything except music (between screens and missions)
     void shutdown();  // close the device (before SDL_Quit)
     // Per-sound parameters from Sounds.lst (EAR sound objects, parsed by FUN_1012d380): volumes 0..10000, ranges in
@@ -95,6 +97,8 @@ private:
     std::string pinned_;                   // the cued track, looped
     std::shared_ptr<Clip> nextTrack_;
     std::atomic<bool> loadingTrack_{false};
+    std::thread musicWorker_;
+    unsigned musicRequest_ = 0;  // under mutex_; changes when a cue supersedes a pending decode
     bool musicOn_ = false;
     std::shared_ptr<Clip> decodeTrack(const std::string& path);
     void gains(float volume, const Vec3* at, const SoundInfo& si, float& l, float& r, float* level = nullptr) const;
@@ -114,6 +118,7 @@ private:
     const FileSystem* fs_ = nullptr;
     SDL_AudioStream* stream_ = nullptr;
     std::mutex mutex_;
+    std::atomic<bool> effectsPaused_{false};
     std::vector<Voice> voices_;
     std::unordered_map<std::string, std::shared_ptr<Clip>> cache_;
     std::deque<std::string> dialog_;

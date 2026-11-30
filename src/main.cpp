@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -29,14 +30,18 @@ static void usage() {
 }
 
 static bool looksLikeData(const std::string& d) {
-    std::string p = d + "/simpack.prj";
-    SDL_IOStream* io = SDL_IOFromFile(p.c_str(), "rb");
-    if (!io) {
-        p = d + "/SIMPACK.PRJ";
-        io = SDL_IOFromFile(p.c_str(), "rb");
+    int count = 0;
+    char** files = SDL_GlobDirectory(d.c_str(), "simpack.*", SDL_GLOB_CASEINSENSITIVE, &count);
+    bool project = false, index = false;
+    for (int i = 0; files && i < count; ++i) {
+        const std::string name = lower(files[i]);
+        SDL_PathInfo info;
+        if (!SDL_GetPathInfo((d + "/" + files[i]).c_str(), &info) || info.type != SDL_PATHTYPE_FILE) continue;
+        if (name == "simpack.prj") project = true;
+        if (name == "simpack.map") index = true;
     }
-    if (io) SDL_CloseIO(io);
-    return io != nullptr;
+    SDL_free(files);
+    return project && index;
 }
 
 int main(int argc, char** argv) {
@@ -126,16 +131,16 @@ int main(int argc, char** argv) {
                                  "\"Setting up the game folder\"), or the Heavy Gear II CD itself.",
                                  nullptr);
         for (;;) {
-            struct Pick { bool done = false; std::string path; } pick;
+            struct Pick { std::atomic<bool> done{false}; std::string path; } pick;
             const char* home = SDL_getenv("HOME");
             SDL_ShowOpenFolderDialog(
                 [](void* ud, const char* const* list, int) {
                     auto* p = static_cast<Pick*>(ud);
                     if (list && list[0]) p->path = list[0];
-                    p->done = true;
+                    p->done.store(true, std::memory_order_release);
                 },
                 &pick, nullptr, home, false);
-            while (!pick.done) {
+            while (!pick.done.load(std::memory_order_acquire)) {
                 SDL_Event ev;
                 while (SDL_PollEvent(&ev)) {}
                 SDL_Delay(20);
@@ -242,29 +247,37 @@ int main(int argc, char** argv) {
             setup.player.armor = gear.armor, setup.player.fireControl = gear.fireControl;
             setup.net = &net;
             MissionResult r = runMission(app, setup, &test);
-            printf("match over: %s\n", r.outcome == MissionResult::Success ? "won" : "lost");
-            for (auto& p : net.players()) printf("  %s %d/%d\n", p.name.c_str(), p.kills, p.deaths);
+            if (r.outcome == MissionResult::Error) {
+                fprintf(stderr, "%s\n", r.error.c_str());
+                rc = 1;
+            } else {
+                printf("match over: %s\n", r.outcome == MissionResult::Success ? "won" : "lost");
+                for (auto& p : net.players()) printf("  %s %d/%d\n", p.name.c_str(), p.kills, p.deaths);
+            }
             net.stop();
         }
     } else if (!missionName.empty()) {
         MissionSetup setup;
         setup.mission = missionName;
-        // the space flag (DAT_1026667c + 0x14d) comes from the mission's own briefing record, as in the shell: the
-        // .MSN named after the mission, else the one whose .ANN is this mission (hg2shell.prj)
+        // Use the briefing for this .ANN, as the shell does for the mission title and space flag.
         {
             std::string id = upper(missionName);
             if (id.size() > 4 && id.substr(id.size() - 4) == ".ANN") id.resize(id.size() - 4);
             Bytes b;
             MsnInfo m;
-            bool found = app.fs.read(id + ".MSN", b) && parseMsn(b, m);
+            bool found = app.fs.read(id + ".MSN", b) && parseMsn(b, m) && upper(m.id) == id;
             if (!found)
                 for (auto& n : app.fs.shell().names()) {
                     if (n.size() < 4 || upper(n.substr(n.size() - 4)) != ".MSN") continue;
                     MsnInfo k;
                     if (app.fs.read(n, b) && parseMsn(b, k) && upper(k.id) == id) { m = k, found = true; break; }
                 }
-            if (found) setup.space = m.space;
-            if (found && m.space) SDL_Log("mission %s: space (from its briefing record)", id.c_str());
+            if (found) {
+                setup.space = m.space;
+                const std::string title = lower(m.title);
+                if (title != "temp title" && title != "none") setup.title = m.title;
+                if (m.space) SDL_Log("mission %s: space (from its briefing record)", id.c_str());
+            }
         }
         // test: squad mates / instant-action waves on any mission
         for (int i = 0; i < squadTest; i++) setup.squad.push_back({"Mate " + std::to_string(i + 1), {}});

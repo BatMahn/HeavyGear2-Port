@@ -165,23 +165,6 @@ void Combat::setRemoteHealth(int object, bool alive, float fraction) {
     }
 }
 
-void Combat::revive(int object, const GearDef& def) {
-    auto it = units_.find(object);
-    if (it == units_.end()) return;
-    Unit keep = it->second;
-    addUnit(object, def);
-    Unit& u = units_[object];
-    u.loadout = keep.loadout, u.broken.assign(u.loadout.size(), false), u.remote = keep.remote, u.first = keep.first;
-    for (auto& l : u.loadout)
-        if (l.def && l.def->ammunition > 0) l.ammo = l.def->ammunition;
-    if (keep.maxHp > 0 && u.armoured) {  // keep shell stats (setStats)
-        float k = keep.maxHp / std::max(1.f, u.maxHp);
-        u.hp = u.maxHp = keep.maxHp;
-        for (auto& p : u.parts) p.hp *= k, p.maxHp *= k;
-    }
-    u.fireControl = keep.fireControl;
-}
-
 void Combat::setSystems(int object, int sensors, int maneuver, uint32_t perks, uint32_t flaws) {
     auto it = units_.find(object);
     if (it == units_.end()) return;
@@ -228,6 +211,7 @@ void Combat::addUnit(int object, const GearDef& def) {
     }
     u.damageTexture = def.damageTexture;
     structure_.erase(object);
+    aimTarget_.erase(object);
     for (auto& d : def.damageParts) {
         Part p;
         p.frame = upper(d.frame), p.system = d.system;

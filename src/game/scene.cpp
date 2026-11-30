@@ -743,7 +743,8 @@ bool Scene::load(const std::string& missionName, std::string* err, const std::fu
             hasTerrain_ = true;
             buildTerrain();
         } else {
-            SDL_Log("terrain failed: %s", mission_.terrain.c_str());
+            if (err) *err = "Could not load " + mission_.terrain + ". Check the Terrain folder in your Heavy Gear II game data.";
+            return false;
         }
     }
     if (!mission_.skyModel.empty()) sky_ = model(mission_.skyModel);

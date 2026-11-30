@@ -22,18 +22,18 @@ const char* kCharArt = "Sbkchrtr.TGA";
 const char* kTrideoArt = "Sbackgnd.TGA";
 const char* kTacticalArt = "SBAKTACT.TGA";
 
-std::vector<std::string> split(const std::string& s, char sep) {
+std::vector<std::string> split(const std::string& s, char sep, bool keepEmpty = false) {
     std::vector<std::string> out;
     std::string cur;
     for (char c : s) {
         if (c == sep) {
-            if (!cur.empty()) out.push_back(cur);
+            if (keepEmpty || !cur.empty()) out.push_back(cur);
             cur.clear();
         } else {
             cur += c;
         }
     }
-    if (!cur.empty()) out.push_back(cur);
+    if (keepEmpty || !cur.empty()) out.push_back(cur);
     return out;
 }
 std::string join(const std::vector<std::string>& v, char sep) {
@@ -78,9 +78,9 @@ bool Settings::load(const std::string& path) {
         else if (k == "shell") shell = v;
         else if (k == "external") externalView = v != 0;
         else if (k == "invert") invertMouse = v != 0;
-        else if (k == "bind") {
+        else if (k == "bind" || (k == "bindings" && line.substr(eq + 1) == "empty")) {
             if (!bindings.loaded()) bindings.beginLoad();
-            bindings.loadLine(line.substr(eq + 1));
+            if (k == "bind") bindings.loadLine(line.substr(eq + 1));
         }
         else if (k == "particles") particles = std::clamp(int(v), 0, 2);
         else if (k == "fullscreen") fullscreen = v != 0;
@@ -99,6 +99,7 @@ bool Settings::save(const std::string& path) const {
       << "\ninvert=" << invertMouse << "\nparticles=" << particles << "\nfullscreen=" << fullscreen
       << "\nmsaa=" << msaa << "\nmoviefilter=" << movieFilter << "\nmovie43=" << movie43 << "\n";
     if (!dataDir.empty()) f << "data=" << dataDir << "\n";
+    if (bindings.list.empty()) f << "bindings=empty\n";
     for (const std::string& b : bindings.serialize()) f << "bind=" << b << "\n";
     return true;
 }
@@ -643,6 +644,7 @@ bool Shell::captureBinding(const SDL_Event& ev) {
     // the next key or mouse button becomes the selected command's binding (Esc cancels); Ctrl / Alt / Shift alone wait
     // for the key they link
     Binding nb;
+    SDL_Keymod mod;
     if (ev.type == SDL_EVENT_KEY_DOWN) {
         if (ev.key.repeat) return true;
         SDL_Scancode sc = ev.key.scancode;
@@ -651,14 +653,18 @@ bool Shell::captureBinding(const SDL_Event& ev) {
             sc == SDL_SCANCODE_LSHIFT)
             return true;
         nb.kind = Binding::Key, nb.code = int(sc);
-        nb.link = (ev.key.mod & SDL_KMOD_CTRL) ? 1 : (ev.key.mod & SDL_KMOD_ALT) ? 2 : (ev.key.mod & SDL_KMOD_LSHIFT) ? 3 : 0;
+        // Right Shift can be the binding itself, or a modifier for another key.
+        mod = sc == SDL_SCANCODE_RSHIFT ? SDL_Keymod(ev.key.mod & ~SDL_KMOD_RSHIFT) : ev.key.mod;
     } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button != SDL_BUTTON_LEFT) {
         // the left button picks the screen's buttons; the others bind (1 right, 2 middle, 3 / 4 extra)
         int bt = ev.button.button;
+        if (bt < SDL_BUTTON_MIDDLE || bt > SDL_BUTTON_X2) return true;
         nb.kind = Binding::MouseButton, nb.code = bt == SDL_BUTTON_RIGHT ? 1 : bt == SDL_BUTTON_MIDDLE ? 2 : bt == SDL_BUTTON_X1 ? 3 : 4;
+        mod = SDL_GetModState();
     } else {
         return false;
     }
+    nb.link = (mod & SDL_KMOD_CTRL) ? 1 : (mod & SDL_KMOD_ALT) ? 2 : (mod & SDL_KMOD_SHIFT) ? 3 : 0;
     std::vector<Cmd> cmds;
     for (int i = 0; i < int(Cmd::Count); i++)
         if (Bindings::info(Cmd(i)).category == bindCat_) cmds.push_back(Cmd(i));
@@ -958,7 +964,10 @@ void Shell::loadGame() {
         MsnInfo m;
         // a return save resumes at the next mission's briefing
         std::string id = s.mission;
-        if (s.kind == 'R' && data_.msn(id, m) && !m.nextId.empty() && lower(m.nextId) != "end") id = m.nextId;
+        if (s.kind == 'R') {
+            if (!s.resume.empty()) id = s.resume;
+            else if (data_.msn(id, m) && !m.nextId.empty() && lower(m.nextId) != "end") id = m.nextId;
+        }
         p->mission = id;
         if (openMission(id)) go(Scr::Briefing);
     }
@@ -2126,10 +2135,15 @@ void Shell::launch() {
         p->sorties++;
         p->kills += result_.kills, p->shots += result_.shots, p->hits += result_.hits;
         if (result_.outcome == MissionResult::Failure) p->deaths++;
-        if (result_.outcome == MissionResult::Success || result_.outcome == MissionResult::Alternate)
+        if (result_.outcome == MissionResult::Success || result_.outcome == MissionResult::Alternate) {
             for (auto& l : result_.squadLost)
                 if (std::find(p->lost.begin(), p->lost.end(), l) == p->lost.end()) p->lost.push_back(l);
-        saveRoster();
+            const std::string next = campaignDestination();
+            p->mission = next.empty() || lower(next) == "end" ? kCampaignStart : next;
+            autosave('R', p->mission);
+        } else {
+            saveRoster();
+        }
     }
     go(Scr::Debrief);
     ui_.begin(app_.r.width(), app_.r.height());
@@ -2140,14 +2154,15 @@ void Shell::debrief() {
     const MissionResult& r = result_;
     std::string text;
     bool won = r.outcome == MissionResult::Success, alt = r.outcome == MissionResult::Alternate;
-    if (mode_ == Mode::Multi) {
+    if (r.outcome == MissionResult::Error) {
+        text = "The mission could not be loaded:\n" + r.error;
+    } else if (mode_ == Mode::Multi) {
         text = (won ? "You won the match.\n\n" : r.outcome == MissionResult::Aborted ? "You left the match.\n\n" : "Match over.\n\n") + mpScores_;
     } else if (mode_ == Mode::Instant) {
         text = won ? "All enemy waves destroyed." : r.outcome == MissionResult::Aborted ? "Mission aborted." : "Your squad was defeated.";
     } else {
         text = won ? msn_.success : alt ? msn_.alternate : msn_.failure;
         if (r.outcome == MissionResult::Aborted) text = "Mission aborted.";
-        if (r.outcome == MissionResult::Error) text = "The mission could not be loaded:\n" + r.error;
     }
     if (!r.squadLost.empty()) text += "\n\nLost in action: " + join(r.squadLost, ',');
     {
@@ -2181,19 +2196,12 @@ void Shell::debrief() {
         else if (mode_ == Mode::Multi) go(Scr::Multi);
         else go(Scr::Briefing);
     } else if (ui_.clicked("low_dbrf_continue.btn") && progress) {
-        CampaignPilot* p = pilot();
-        std::string next = won ? msn_.nextId : msn_.altId;
-        if (next.empty()) next = msn_.nextId;
-        autosave('R');
+        const std::string next = campaignDestination();
         if (lower(next) == "end" || next.empty()) {
             if (won) queueMovie(msn_.outroMovie);
-            if (p) p->mission = kCampaignStart;
-            saveRoster();
             creditScroll_ = 0, creditT_ = 0;
             go(Scr::Credits);
         } else {
-            if (p) p->mission = next;
-            saveRoster();
             if (won) queueMovie(msn_.outroMovie);
             if (openMission(next)) {
                 go(Scr::Briefing);
@@ -2426,11 +2434,15 @@ void Shell::instantAction() {
 }
 
 // ---------------------------------------------------------------- saves
-void Shell::autosave(char kind) {
+std::string Shell::campaignDestination() const {
+    return result_.outcome == MissionResult::Alternate && !msn_.altId.empty() ? msn_.altId : msn_.nextId;
+}
+
+void Shell::autosave(char kind, const std::string& resume) {
     CampaignPilot* p = pilot();
     if (!p) return;
     Save s;
-    s.mission = msn_.id, s.kind = kind, s.date = nowString(), s.lost = p->lost;
+    s.mission = msn_.id, s.kind = kind, s.date = nowString(), s.lost = p->lost, s.resume = resume;
     // one save per mission and kind: the newest replaces the old
     p->saves.erase(std::remove_if(p->saves.begin(), p->saves.end(), [&](const Save& o) { return o.mission == s.mission && o.kind == kind; }),
                    p->saves.end());
@@ -2467,12 +2479,13 @@ void Shell::loadRoster() {
         else if (k == "shots") p->shots = atoi(v.c_str());
         else if (k == "hits") p->hits = atoi(v.c_str());
         else if (k == "difficulty") p->difficulty = float(atof(v.c_str()));
-        else if (k == "save") {  // mission|kind|date|lost,lost
-            auto parts = split(v, '|');
+        else if (k == "save") {  // mission|kind|date|lost,lost|resume
+            auto parts = split(v, '|', true);
             if (parts.size() >= 3) {
                 Save s;
                 s.mission = parts[0], s.kind = parts[1].empty() ? 'L' : parts[1][0], s.date = parts[2];
                 if (parts.size() > 3) s.lost = split(parts[3], ',');
+                if (parts.size() > 4) s.resume = parts[4];
                 p->saves.push_back(s);
             }
         }
@@ -2490,7 +2503,11 @@ void Shell::saveRoster() {
           << "\ndeaths=" << p.deaths << "\nshots=" << p.shots << "\nhits=" << p.hits << "\ndifficulty=" << p.difficulty << "\n";
         if (!p.refit.empty()) f << "refit=" << p.refit << "\n";
         if (!p.restat.empty()) f << "restat=" << p.restat << "\n";
-        for (auto& s : p.saves) f << "save=" << s.mission << "|" << s.kind << "|" << s.date << "|" << join(s.lost, ',') << "\n";
+        for (auto& s : p.saves) {
+            f << "save=" << s.mission << "|" << s.kind << "|" << s.date << "|" << join(s.lost, ',');
+            if (!s.resume.empty()) f << "|" << s.resume;
+            f << "\n";
+        }
     }
 }
 

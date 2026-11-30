@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 
 #include "../src/assets/assets.h"
@@ -21,6 +22,25 @@
 #include "../src/script/system.h"
 
 using namespace hg2;
+
+static std::set<std::string> missionFiles(const FileSystem& fs, const std::filesystem::path& root) {
+    std::set<std::string> names;
+    auto add = [&](std::string name) {
+        std::string ext = extension(name);
+        if (ext == "an~") name.back() = 'N';
+        if (ext == "ann" || ext == "an~") names.insert(upper(basename(name)));
+    };
+    for (const auto& name : fs.sim().names()) add(name);
+    for (const auto& name : fs.shell().names()) add(name);
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (entry.is_regular_file(ec)) add(entry.path().filename().string());
+        if (entry.is_directory(ec) && lower(entry.path().filename().string()) == "mission")
+            for (const auto& file : std::filesystem::directory_iterator(entry.path(), ec))
+                if (file.is_regular_file(ec)) add(file.path().filename().string());
+    }
+    return names;
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -65,26 +85,28 @@ int main(int argc, char** argv) {
                 else bad++, printf("image FAIL %s\n", n.c_str());
             }
         }
-        for (const char* pre : {"D", "H", "M", "S", "T"})
-            for (int i = 0; i < 40; i++) {
-                char nm[32];
-                snprintf(nm, sizeof nm, "mission/%s%02d.ann", pre, i);
-                Bytes b;
-                if (!fs.read(nm, b)) continue;
-                Mission m;
-                std::string err;
-                if (!loadMission(b, m, &err)) {
-                    bad++, printf("mission FAIL %s: %s\n", nm, err.c_str());
-                    continue;
-                }
-                ok++;
-                if (!m.terrain.empty()) {
-                    Bytes tb;
-                    Terrain t;
-                    if (fs.read(m.terrain, tb) && loadTerrain(tb, t)) ok++;
-                    else bad++, printf("terrain FAIL %s\n", m.terrain.c_str());
-                }
+        const auto missions = missionFiles(fs, argv[1]);
+        for (const auto& name : missions) {
+            Bytes b;
+            if (!fs.read("mission/" + name, b) && !fs.read(name, b)) {
+                bad++, printf("mission FAIL %s: could not read file\n", name.c_str());
+                continue;
             }
+            Mission m;
+            std::string err;
+            if (!loadMission(b, m, &err)) {
+                bad++, printf("mission FAIL %s: %s\n", name.c_str(), err.c_str());
+                continue;
+            }
+            ok++;
+            if (!m.terrain.empty()) {
+                Bytes tb;
+                Terrain t;
+                if (fs.read(m.terrain, tb) && loadTerrain(tb, t)) ok++;
+                else bad++, printf("terrain FAIL %s (%s)\n", m.terrain.c_str(), name.c_str());
+            }
+        }
+        printf("checked %zu mission files\n", missions.size());
         printf("ok %d, failed %d\n", ok, bad);
         return bad ? 2 : 0;
     }

@@ -358,9 +358,10 @@ Mat4 animLocalBlend(const AnimTrack* a, float ta, const AnimTrack* b, float tb, 
 
 // ------------------------------------------------------------------ terrain
 bool loadTerrain(const Bytes& data, Terrain& out) {
+    if (data.size() < 4) return false;
     Reader r(data);
     uint32_t nt = r.u32();
-    if (nt > 56) nt = 56;
+    if (nt > 56 || r.left() < nt * 128 + 16) return false;
     for (uint32_t i = 0; i < nt; i++) {
         const char* s = reinterpret_cast<const char*>(r.p);
         out.textures.emplace_back(s, strnlen(s, 128));
@@ -369,7 +370,7 @@ bool loadTerrain(const Bytes& data, Terrain& out) {
     r.skip(16);
     out.tiles.resize(128 * 128);
     for (auto& t : out.tiles) {
-        if (!r.ok(116)) return false;
+        if (r.left() < 116) return false;
         t.x0 = r.i32(), t.z0 = r.i32(), t.x1 = r.i32(), t.z1 = r.i32();
         r.p -= 16;
         for (int32_t& f : t.f) f = r.i32();
@@ -377,14 +378,17 @@ bool loadTerrain(const Bytes& data, Terrain& out) {
         int cnt = t.f[11];
         t.dim = t.f[12];
         t.step = t.f[15];
-        if (cnt <= 0 || cnt > 4096 || t.dim * t.dim != cnt || t.step <= 0 || !r.ok(size_t(cnt) * 4)) return false;
+        if (t.dim < 2 || t.dim > 64 || t.dim * t.dim != cnt || t.step <= 0 || r.left() < size_t(cnt) * 4) return false;
         t.h.resize(size_t(cnt));
         t.attr.resize(size_t(cnt));
         for (auto& h : t.h) h = r.u16();
         for (auto& a : t.attr) a = r.u16();
     }
+    if (r.left() < out.tiles.size() * sizeof(TerrainTile::tex) + sizeof(uint32_t)) return false;
     for (auto& t : out.tiles)
         for (int32_t& x : t.tex) x = r.i32();
+    uint32_t n = r.u32();
+    if (n > r.left() / 12) return false;
     // The file's first axis is the world's Z: mission objects only sit on the ground when the grid is read
     // transposed (checked on every mission). Swap to world X/Z here so everything downstream is plain.
     std::vector<TerrainTile> tt(out.tiles.size());
@@ -402,8 +406,7 @@ bool loadTerrain(const Bytes& data, Terrain& out) {
             tt[size_t(b) * 128 + a] = std::move(t);
         }
     out.tiles.swap(tt);
-    uint32_t n = r.u32();
-    for (uint32_t i = 0; i < n && r.ok(12); i++) out.table.push_back({r.f32(), r.f32(), r.f32()});
+    for (uint32_t i = 0; i < n; i++) out.table.push_back({r.f32(), r.f32(), r.f32()});
     return true;
 }
 

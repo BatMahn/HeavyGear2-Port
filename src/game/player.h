@@ -50,7 +50,7 @@ public:
     // Hit reaction (ECY triggers 12 / 13 / 14 for light / medium / heavy damage, kind-3 transitions to a body
     // animation played over the current one).
     void hitReaction(int level);
-    void revive();                    // stand up again (network respawn)
+    void revive(const Vec3& spawn);   // stand up again at a new position (network respawn)
     void setInputState(bool airborne, bool skates) { if (skates != skating()) setSkates(skates); (void)airborne; }
     // Knock-down (criticals 0x80000 and heavy hits, ECY triggers 0x11 .. 0x14): the gear falls and stays down
     // until a Stand Up (trigger 7).

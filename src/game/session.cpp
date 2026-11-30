@@ -102,7 +102,10 @@ MissionResult runMission(AppContext& app, const MissionSetup& setup, const TestO
     Renderer::ResourceMark mark = app.r.mark();
     app.audio.effectsVolume = app.settings.effects;
     MissionResult res = play(app, setup, test ? *test : none);
-    if (app.audioOk) app.audio.stopAll();
+    if (app.audioOk) {
+        app.audio.stopAll();
+        app.audio.pauseEffects(false);
+    }
     app.r.setOverlay({});
     app.r.setDynamic({}, {});
     app.r.releaseTo(mark);
@@ -416,12 +419,14 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     }
     Combat combat;
     if (player.active()) combat.init(fs, scene, player.def(), player.object());
+    auto applyGearChoice = [&](int object, const GearChoice& gear) {
+        if (!gear.weapons.empty()) combat.setLoadout(object, gear.weapons);
+        if (gear.armor > 0) combat.setStats(object, gear.armor, gear.fireControl);
+        if (gear.hasSystems) combat.setSystems(object, gear.sensors, gear.maneuver, gear.perks, gear.flaws);
+    };
     combat.multiplayer = setup.net != nullptr;
     if (player.active() && getenv("HG2_FOOTDBG")) SDL_Log("player object %d", player.object());
-    if (player.active() && !setup.player.weapons.empty()) combat.setLoadout(player.object(), setup.player.weapons);
-    if (player.active() && setup.player.armor > 0) combat.setStats(player.object(), setup.player.armor, setup.player.fireControl);
-    if (player.active() && setup.player.hasSystems)
-        combat.setSystems(player.object(), setup.player.sensors, setup.player.maneuver, setup.player.perks, setup.player.flaws);
+    if (player.active()) applyGearChoice(player.object(), setup.player);
     AiSystem ai;
     if (player.active()) ai.init(fs, scene, combat, player);
     // the space world (DAT_1026667c + 0x14d): FUN_1008dba0 creates the world with FUN_100a3ff0(1) when the first
@@ -448,10 +453,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     for (size_t i = 0; i < mates.size(); i++) {
         combat.setEjectChance(mates[i], 0.8f);
         ai.follow(mates[i], player.object(), int(i % 2), int(i / 2));
-        if (!setup.squad[i].gear.weapons.empty()) combat.setLoadout(mates[i], setup.squad[i].gear.weapons);
-        if (setup.squad[i].gear.armor > 0) combat.setStats(mates[i], setup.squad[i].gear.armor, setup.squad[i].gear.fireControl);
-        const GearChoice& g = setup.squad[i].gear;
-        if (g.hasSystems) combat.setSystems(mates[i], g.sensors, g.maneuver, g.perks, g.flaws);
+        applyGearChoice(mates[i], setup.squad[i].gear);
     }
     Audio* audio = app.audioOk && !offscreen ? &app.audio : nullptr;
     if (audio && getenv("HG2_DEBUG")) SDL_Log("mission RedBook_Track %d", scene.mission().musicTrack);
@@ -618,10 +620,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     std::vector<IaState> ia(iaUnits.size());
     auto iaReset = [&](size_t i) {  // FUN_100bbf40 plus the shell's gear choices
         int idx = iaUnits[i];
-        const GearChoice& eg = setup.enemies[i].gear;
-        if (!eg.weapons.empty()) combat.setLoadout(idx, eg.weapons);
-        if (eg.armor > 0) combat.setStats(idx, eg.armor, eg.fireControl);
-        if (eg.hasSystems) combat.setSystems(idx, eg.sensors, eg.maneuver, eg.perks, eg.flaws);
+        applyGearChoice(idx, setup.enemies[i].gear);
         ai.command(idx, "nonCombatTactic", 0, 0, 0, "HuntUser");
         ai.setAutoSleep(idx, false);
     };
@@ -1295,6 +1294,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     struct Remote {
         int id = -1, obj = -1;
         Player body;
+        GearChoice gear;
         NetState st;
         bool have = false;
     };
@@ -1303,10 +1303,22 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     float netSendT = 0, respawnT = 0, matchT = 0;
     uint32_t netSeq = 0;
     bool deathSent = false, botClose = false;
+    auto resetNetworkGear = [&](Player& body, const GearChoice& gear, bool remote) {
+        combat.addUnit(body.object(), body.def());
+        applyGearChoice(body.object(), gear);
+        combat.setRemote(body.object(), remote);
+    };
     auto spawnPoint = [&](int id) {
         if (spawnPoints.empty()) return player.position();
+        std::vector<Vec3> safeRespawns;
+        for (const Vec3& p : spawnPoints) {
+            const Surface* surface = scene.surfaceAt(p.x, p.z);
+            if ((!surface || surface->damage <= 0) && (!scene.mission().hasWater || p.y >= scene.waterLevel()))
+                safeRespawns.push_back(p);
+        }
+        const auto& choices = safeRespawns.empty() ? spawnPoints : safeRespawns;
         std::mt19937 g{uint32_t(id * 7919) ^ net->seed ^ uint32_t(SDL_GetTicks())};
-        return spawnPoints[size_t(std::uniform_int_distribution<size_t>(0, spawnPoints.size() - 1)(g))];
+        return choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g)];
     };
     auto netObjFor = [&](int netId) -> int {
         if (net && netId == net->myId()) return player.object();
@@ -1321,7 +1333,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         return -1;
     };
     if (net && player.active()) {
-        // spawn ring round the arena's start: every player gets a slot by id; respawns pick any of them
+        // Spawn ring around the arena start. Respawns prefer dry ground without damaging terrain.
         Vec3 c = player.position();
         auto& ps = net->players();
         int n = std::max<int>(8, int(ps.size()));
@@ -1357,10 +1369,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             combat.grow(m.objects.size());
             world.unitNames.push_back(o.name), world.unitTeams.push_back(o.team);
             if (!r->body.initObject(fs, scene, r->obj)) continue;
-            combat.addUnit(r->obj, r->body.def());
-            if (!np.gear.weapons.empty()) combat.setLoadout(r->obj, np.gear.weapons);
-            if (np.gear.armor > 0) combat.setStats(r->obj, np.gear.armor, np.gear.fireControl);
-            combat.setRemote(r->obj, true);
+            r->gear = {np.gear.chassis, np.gear.weapons, np.gear.armor, np.gear.fireControl};
+            resetNetworkGear(r->body, r->gear, true);
             if (audio) r->body.audio = audio;
             r->body.particles = &particles;
             remotes.push_back(std::move(r));
@@ -1387,10 +1397,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             for (auto& r : remotes)
                 if (r->id == st.id && (!r->have || st.seq > r->st.seq)) {
                     if (r->have && !r->st.alive && st.alive) {  // respawned over there
-                        r->body.revive();
-                        scene.clearDamage(r->obj);
-                        combat.revive(r->obj, r->body.def());
-                        r->body.teleport(st.pos);
+                        r->body.revive(st.pos);
+                        resetNetworkGear(r->body, r->gear, true);
                     }
                     r->st = st, r->have = true;
                     combat.setRemoteHealth(r->obj, st.alive != 0, st.hp);
@@ -1402,6 +1410,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             if (getenv("HG2_DEBUG")) SDL_Log("net: fire from %d (obj %d) %s", f.id, o, ok ? "replayed" : "dropped");
         }
         net->fires.clear();
+        // Death reports score and announce the kill. Only sequenced gear state changes the remote body's health.
         for (auto& d : net->deaths) {
             SDL_Log("net: death of %d by %d", d.victim, d.killer);
             const NetPlayer* v = net->player(d.victim);
@@ -1409,8 +1418,6 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             std::string vn = v ? v->name : "?", kn = k ? k->name : "?";
             banner = d.killer == d.victim || d.killer < 0 ? vn + " DIED" : kn + " KILLED " + vn;
             bannerUntil = scripts.time() + 3.f;
-            int vo = netObjFor(d.victim);
-            if (vo >= 0 && vo != player.object()) combat.setRemoteHealth(vo, false, 0);
         }
         net->deaths.clear();
         for (int id : net->left)
@@ -1453,11 +1460,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         }
         if (!alive && deathSent && (respawnT -= dt) <= 0) {
             deathSent = false;
-            player.revive();
+            player.revive(spawnPoint(net->myId()));
             if (deathCam) deathCam = false, camPitch = savedPitch, camZoom = savedZoom, external = app.settings.externalView;
-            scene.clearDamage(player.object());
-            combat.revive(player.object(), player.def());
-            player.teleport(spawnPoint(net->myId()));
+            resetNetworkGear(player, setup.player, false);
             banner = "RESPAWNED", bannerUntil = scripts.time() + 2.f;
         }
         // the match ends at the frag limit or the time limit (the host decides)
@@ -1685,11 +1690,10 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     if (freecam && chase) enterFreecam(), chase = false;
     auto setPaused = [&](bool on) {
         paused = on;
+        edge = PlayerInput{};
         SDL_SetWindowRelativeMouseMode(win, !on);
         pauseHover = -1, pauseMouseX = -1;
-        if (audio) {
-            if (on) audio->stopAll();
-        }
+        if (audio && !net) audio->pauseEffects(on);
     };
     for (;;) {
         SDL_Event ev;
@@ -1699,10 +1703,12 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 return finish(MissionResult::Quit);
             }
             if (paused) {
-                if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE) setPaused(false);
-                else if (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN))
-                    pauseHover = (std::max(0, pauseHover) + (ev.key.key == SDLK_UP ? 2 : 1)) % 3;
-                else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+                    (ev.key.key == SDLK_ESCAPE || keys.pressed(Cmd::Abort, ev))) setPaused(false);
+                else if (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN)) {
+                    if (pauseHover < 0) pauseHover = ev.key.key == SDLK_UP ? 2 : 0;
+                    else pauseHover = (pauseHover + (ev.key.key == SDLK_UP ? 2 : 1)) % 3;
+                } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                     pauseMouseX = ev.motion.x * SDL_GetWindowPixelDensity(win), pauseMouseY = ev.motion.y * SDL_GetWindowPixelDensity(win);
                     pauseHover = -1;
                     for (int i = 0; i < 3; i++) {
@@ -1710,7 +1716,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                         pauseItemRect(i, x, y, w, h);
                         if (pauseMouseX >= x && pauseMouseX < x + w && pauseMouseY >= y && pauseMouseY < y + h) pauseHover = i;
                     }
-                } else if ((ev.type == SDL_EVENT_MOUSE_BUTTON_UP && pauseHover >= 0) ||
+                } else if ((ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT && pauseHover >= 0) ||
                            (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) && pauseHover >= 0)) {
                     if (pauseHover == 0) setPaused(false);
                     else if (pauseHover == 1) {
@@ -1805,8 +1811,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             }
         }
         last = now;
-        if (paused) {
-            if (net) net->poll();  // keep the connection alive; the world goes on without us
+        if (paused && !net) {
             FrameParams fp = frameParams();
             buildHud(fp);
             particles.setWater(scene.mission().hasWater, scene.waterLevel());
@@ -1821,11 +1826,11 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         }
         scripts.update(dt);
         scene.setTime(scripts.time());
-        const bool* k = SDL_GetKeyboardState(nullptr);
+        const bool* k = paused ? nullptr : SDL_GetKeyboardState(nullptr);
         PlayerInput pin;
         const SDL_MouseButtonFlags mbuttons = SDL_GetMouseState(nullptr, nullptr);
-        auto held = [&](Cmd c) { return keys.held(c, k, mbuttons); };
-        if (chase) {
+        auto held = [&](Cmd c) { return !paused && keys.held(c, k, mbuttons); };
+        if (chase && !paused) {
             pin.throttle = (held(Cmd::Forward) ? 1.f : 0.f) - (held(Cmd::Backward) ? 1.f : 0.f);
             pin.turn = (held(Cmd::SteerRight) ? 1.f : 0.f) - (held(Cmd::SteerLeft) ? 1.f : 0.f);
             pin.strafe = (held(Cmd::SideStepRight) ? 1.f : 0.f) - (held(Cmd::SideStepLeft) ? 1.f : 0.f);
@@ -1881,7 +1886,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         if (combat.takeCripple(player.object())) player.cripple();
         combat.setPosture(player.object(), player.postureCode());
         // the user's visual sensor looks along its pov frame (Combat::sensorAxis)
-        if (botClose && !dead) pin.throttle = 1;
+        if (botClose && !dead && !paused) pin.throttle = 1;
         player.update(dt, pin);
         if (float v = player.takeImpact()) combat.hardLanding(player.object(), v);
             combat.setSpeed(player.object(), player.speed());
@@ -1910,7 +1915,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             combat.setAimTarget(player.object(), userTarget);
             fired = combat.fire(fmz, faim);
         }
-        if (net && getenv("HG2_NETBOT") && !dead)  // test: shoot at the first other player in range
+        if (net && getenv("HG2_NETBOT") && !dead && !paused)  // test: shoot at the first other player in range
             for (auto& r : remotes) {
                 Vec3 tp;
                 if (!r->have || !r->st.alive || !scene.objectPosition(r->obj, tp)) continue;
@@ -1962,14 +1967,16 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 return finish(world.endCode == 1 ? MissionResult::Success : world.endCode == 2 ? MissionResult::Alternate : MissionResult::Failure);
             }
         }
-        float speed = chase ? 0.f : (k[SDL_SCANCODE_LSHIFT] ? 200.f : 40.f) * dt;
-        Vec3 f = cam.forward(), right = normalize(cross(Vec3(0, 1, 0), f));
-        if (k[SDL_SCANCODE_W]) cam.pos += f * speed;
-        if (k[SDL_SCANCODE_S]) cam.pos += f * -speed;
-        if (k[SDL_SCANCODE_D]) cam.pos += right * speed;
-        if (k[SDL_SCANCODE_A]) cam.pos += right * -speed;
-        if (k[SDL_SCANCODE_SPACE]) cam.pos.y += speed;
-        if (k[SDL_SCANCODE_LCTRL]) cam.pos.y -= speed;
+        if (!chase && k) {
+            const float speed = (k[SDL_SCANCODE_LSHIFT] ? 200.f : 40.f) * dt;
+            Vec3 f = cam.forward(), right = normalize(cross(Vec3(0, 1, 0), f));
+            if (k[SDL_SCANCODE_W]) cam.pos += f * speed;
+            if (k[SDL_SCANCODE_S]) cam.pos += f * -speed;
+            if (k[SDL_SCANCODE_D]) cam.pos += right * speed;
+            if (k[SDL_SCANCODE_A]) cam.pos += right * -speed;
+            if (k[SDL_SCANCODE_SPACE]) cam.pos.y += speed;
+            if (k[SDL_SCANCODE_LCTRL]) cam.pos.y -= speed;
+        }
         FrameParams fp = frameParams();
         missionClock += dt;
         buildHud(fp);

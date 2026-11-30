@@ -140,8 +140,6 @@ public:
     void setRemote(int object, bool on) { if (units_.count(object)) units_[object].remote = on; }
     // Network play: set a remote unit's state from its owner (alive and armour fraction).
     void setRemoteHealth(int object, bool alive, float fraction);
-    // Back to full armour after a respawn (network play).
-    void revive(int object, const GearDef& def);
     int lastAttacker(int object) const { auto it = units_.find(object); return it == units_.end() ? -1 : it->second.lastAttacker; }
     void setHitpoints(int object, float hp) {
         auto it = units_.find(object);

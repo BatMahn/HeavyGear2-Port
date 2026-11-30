@@ -47,7 +47,8 @@ const MatrixEntry kMatrix1[21] = {{0, 1.00f}, {-10000, 0.60f}, {-10000, 0.83f}, 
 Audio::~Audio() { shutdown(); }
 
 void Audio::shutdown() {
-    for (int i = 0; i < 500 && loadingTrack_; i++) SDL_Delay(10);  // let a track decode finish
+    stopMusic();
+    if (musicWorker_.joinable()) musicWorker_.join();
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
 }
@@ -199,7 +200,8 @@ std::shared_ptr<Audio::Clip> Audio::decodeTrack(const std::string& path) {
 
 bool Audio::startMusic(const std::string& folder) {
     if (!stream_) return false;
-    tracks_.clear(), numbered_.clear(), pinned_.clear();
+    stopMusic();
+    tracks_.clear(), numbered_.clear();
     int n = 0;
     char** list = SDL_GlobDirectory(folder.c_str(), nullptr, SDL_GLOB_CASEINSENSITIVE, &n);
     for (int i = 0; list && i < n; i++) {
@@ -228,6 +230,7 @@ bool Audio::playTrack(int n) {
     std::lock_guard<std::mutex> g(mutex_);
     if (pinned_ == it->second) return true;  // already playing it
     pinned_ = it->second;
+    ++musicRequest_;
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.music; }), voices_.end());
     nextTrack_.reset();
     SDL_Log("music: CD track %d -> %s", n, pinned_.c_str());
@@ -237,6 +240,9 @@ bool Audio::playTrack(int n) {
 void Audio::stopMusic() {
     musicOn_ = false;
     std::lock_guard<std::mutex> g(mutex_);
+    ++musicRequest_;
+    nextTrack_.reset();
+    pinned_.clear();
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.music; }), voices_.end());
 }
 
@@ -515,6 +521,7 @@ void Audio::update() {
                 if (v.music) v.l = v.r = musicVolume;
         }
         if (!playing && !loadingTrack_) {
+            if (musicWorker_.joinable()) musicWorker_.join();
             std::lock_guard<std::mutex> g(mutex_);
             if (nextTrack_) {
                 voices_.push_back({nextTrack_, 0, musicVolume, musicVolume, false, -1, true});
@@ -522,12 +529,13 @@ void Audio::update() {
             } else {
                 loadingTrack_ = true;
                 std::string path = !pinned_.empty() ? pinned_ : tracks_[trackIdx_++ % tracks_.size()];
-                std::thread([this, path]() {
+                const unsigned request = musicRequest_;
+                musicWorker_ = std::thread([this, path, request]() {
                     auto c = decodeTrack(path);
                     std::lock_guard<std::mutex> lk(mutex_);
-                    nextTrack_ = c ? c : std::make_shared<Clip>();
+                    if (request == musicRequest_) nextTrack_ = c ? c : std::make_shared<Clip>();
                     loadingTrack_ = false;
-                }).detach();
+                });
             }
         }
     }
@@ -549,15 +557,24 @@ void Audio::mix(int16_t* out, int frames) {
     std::vector<int32_t> acc(size_t(frames) * 2, 0);
     {
         std::lock_guard<std::mutex> g(mutex_);
+        const bool paused = effectsPaused_;
+        const float master = masterVolume, dialog = dialogVolume;
         for (glideFrames_ += frames; glideFrames_ >= kSpec.freq / 20; glideFrames_ -= kSpec.freq / 20) glideTick();
         for (auto& v : voices_) {
+            if (paused && !v.music) continue;
             const auto& pcm = v.clip->pcm;
-            for (int f = 0; f < frames && v.pos + 1 < pcm.size(); f++, v.pos += 2) {
-                if (v.loop >= 0 && v.pos + 2 >= pcm.size()) v.pos = 0;
-                float k = masterVolume * (v.dialog ? dialogVolume : 1.f);
+            if (pcm.size() < 2) continue;
+            const bool loop = v.loop >= 0 || (v.music && !pinned_.empty());
+            const float k = master * (v.dialog ? dialog : 1.f);
+            for (int f = 0; f < frames; f++, v.pos += 2) {
+                if (v.pos + 1 >= pcm.size()) {
+                    if (!loop) break;
+                    v.pos = 0;
+                }
                 acc[size_t(f) * 2] += int32_t(float(pcm[v.pos]) * v.l * k);
                 acc[size_t(f) * 2 + 1] += int32_t(float(pcm[v.pos + 1]) * v.r * k);
             }
+            if (loop && v.pos + 1 >= pcm.size()) v.pos = 0;
         }
         voices_.erase(std::remove_if(voices_.begin(), voices_.end(),
                                      [](const Voice& v) { return v.loop < 0 && v.pos + 1 >= v.clip->pcm.size(); }),

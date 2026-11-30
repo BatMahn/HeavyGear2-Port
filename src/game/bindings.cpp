@@ -136,7 +136,12 @@ std::string Bindings::controlName(Binding::Kind kind, int code) {
 }
 
 bool Bindings::parseControl(const std::string& name, Binding::Kind& kind, int& code) {
-    if (name.rfind("Mouse Button ", 0) == 0) return kind = Binding::MouseButton, code = atoi(name.c_str() + 13), true;
+    if (name.rfind("Mouse Button ", 0) == 0) {
+        if (name.size() != 14 || name.back() < '0' || name.back() > '4') return false;
+        kind = Binding::MouseButton;
+        code = name.back() - '0';
+        return true;
+    }
     if (iequals(name, "Mouse X-Axis")) return kind = Binding::MouseAxis, code = 0, true;
     if (iequals(name, "Mouse Y-Axis")) return kind = Binding::MouseAxis, code = 1, true;
     kind = Binding::Key;

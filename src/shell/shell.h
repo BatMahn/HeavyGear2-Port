@@ -41,7 +41,13 @@ private:
         bool restat = false;         // structure / perks / flaws changed in the gear lab: `rec` replaces the variant's
         VarRecord rec;
     };
-    struct Save { std::string mission; char kind = 'L'; std::string date; std::vector<std::string> lost; };
+    struct Save {
+        std::string mission;
+        char kind = 'L';
+        std::string date;
+        std::vector<std::string> lost;
+        std::string resume;
+    };
     struct CampaignPilot {
         std::string name, chassis, variant = "Standard", mission = "S2J";
         std::string refit;           // gear lab weapons "slot:WEAPON.WPN,..." (empty: the variant's own)
@@ -111,7 +117,8 @@ private:
     // persistence
     void loadRoster();
     void saveRoster();
-    void autosave(char kind);
+    std::string campaignDestination() const;
+    void autosave(char kind, const std::string& resume = {});
     CampaignPilot* pilot() { return cur_ >= 0 && size_t(cur_) < roster_.size() ? &roster_[size_t(cur_)] : nullptr; }
 
     AppContext& app_;
