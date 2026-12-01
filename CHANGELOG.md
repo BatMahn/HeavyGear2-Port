@@ -5,6 +5,18 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## 0.30.2 - 2026-11-30
+
+- Single-player missions read the weapon definitions assigned to each hardpoint on the disc. Weapons Training now
+  mounts the AGM referred to in its instructions. Right Shift changes the hand weapon and slash picks it up or drops it.
+- Grenades have separate selection and ammunition. Laser targeting can mark a navigation point from the cockpit.
+- The tactical map shows contacts and checkpoints and accepts squad orders, including scouting and defending a point.
+  The radio menu accepts the original number-key sequences for selecting recipients and giving orders. Combat settings
+  include engagement rules, tactics, formation patterns and spacing. The objectives screen lists live mission goals.
+- Joystick axes, buttons and hats can be bound alongside keyboard and mouse controls. The Controls screen can import disc
+  profiles and save custom settings. Some vintage controller labels need to be rebound to their SDL equivalents.
+- Radar zoom wraps through the original ranges. The HUD supports the original display modes and colours.
+
 ## 0.30.1 - 2026-11-30
 
 - Campaign progress is saved when a mission succeeds, including its alternate destination. Leaving the debrief

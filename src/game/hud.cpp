@@ -1,6 +1,10 @@
 #include "hud.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "../render/hudfont.h"
+#include "scene.h"
 
 namespace hg2 {
 
@@ -29,6 +33,28 @@ void Hud::frame(float x, float y, float w, float h, uint32_t c, float t) {
 }
 
 float Hud::textWidth(const std::string& s, float scale) const { return float(s.size()) * kFontCellW * scale; }
+float Hud::lineHeight(float scale) const { return kFontCellH * scale; }
+
+std::vector<std::string> Hud::wrapText(const std::string& text, float width, float scale) const {
+    const size_t columns = size_t(std::max(1.f, width / (kFontCellW * scale)));
+    std::vector<std::string> lines;
+    for (size_t start = 0; start < text.size();) {
+        size_t end = std::min(text.size(), start + columns);
+        const size_t newline = text.find('\n', start);
+        if (newline <= end) end = newline;
+        else if (end < text.size()) {
+            const size_t space = text.rfind(' ', end);
+            if (space != std::string::npos && space > start) end = space;
+        }
+        size_t trimmed = end;
+        while (trimmed > start && (text[trimmed - 1] == ' ' || text[trimmed - 1] == '\r')) --trimmed;
+        lines.push_back(text.substr(start, trimmed - start));
+        start = end;
+        if (start < text.size() && text[start] == '\n') ++start;
+        else while (start < text.size() && text[start] == ' ') ++start;
+    }
+    return lines;
+}
 
 void Hud::text(float x, float y, const std::string& s, uint32_t c, float scale) {
     float cx = x;
@@ -49,6 +75,134 @@ void Hud::text(float x, float y, const std::string& s, uint32_t c, float scale) 
             quad(cx, y, cx + kFontCellW * scale, y + kFontCellH * scale, u0, v0, u1, v1, c);
         }
         cx += kFontCellW * scale;
+    }
+}
+
+TacticalMap::Layout TacticalMap::layout(int width, int height) {
+    const float s = std::max(1.f / 680.f, std::min(float(width) / 680.f, float(height) / 460.f));
+    const float map = std::min(width - 220 * s, height - 80 * s);
+    const float x = (width - map - 208 * s) * 0.5f;
+    const float y = (height - map) * 0.5f;
+    return {{x, y, map, map}, {x + map + 12 * s, y, 196 * s, map}, s};
+}
+
+TacticalMap::Box TacticalMap::Layout::button(int index) const {
+    return {panel.x, panel.y + (24 + 29 * index) * scale, panel.w, 24 * scale};
+}
+
+void TacticalMap::pan(float x, float z) {
+    center_.x += x * span_;
+    center_.z += z * span_;
+}
+
+void TacticalMap::zoom(float steps) {
+    span_ = std::clamp(span_ * std::pow(0.75f, steps), 128.f, 4096.f);
+}
+
+std::optional<Vec3> TacticalMap::pointAt(float x, float y, int width, int height) const {
+    const Box b = layout(width, height).chart;
+    if (!b.contains(x, y)) return {};
+    return center_ + Vec3(((x - b.x) / b.w - 0.5f) * span_, 0, ((y - b.y) / b.h - 0.5f) * span_);
+}
+
+std::optional<TacticalMap::Button> TacticalMap::buttonAt(float x, float y, int width, int height) const {
+    const Layout l = layout(width, height);
+    for (int i = 0; i < ButtonCount; ++i)
+        if (l.button(i).contains(x, y)) return Button(i);
+    return {};
+}
+
+float TacticalMap::pickRadius(int width, int height) const {
+    const Layout l = layout(width, height);
+    return 11 * l.scale * span_ / l.chart.w;
+}
+
+void TacticalMap::draw(Hud& hud, const Scene& scene, const std::vector<Marker>& markers, const std::string& recipient,
+                       Placement placement, float mouseX, float mouseY, const std::string& status,
+                       const std::vector<std::string>& settings) const {
+    const Layout l = layout(hud.width(), hud.height());
+    const Box b = l.chart;
+    const float s = l.scale;
+    const uint32_t text = 0xcde9f1ffu, accent = 0x87e2eeffu;
+    hud.rect(0, 0, float(hud.width()), float(hud.height()), 0x09131bffu);
+    hud.text(b.x, b.y - 28 * s, "TACTICAL MAP", text, 1.25f * s);
+    hud.rect(b.x, b.y, b.w, b.h, 0x14252effu);
+
+    const Vec3 origin = center_ - Vec3(span_ * 0.5f, 0, span_ * 0.5f);
+    if (scene.hasTerrain()) {
+        constexpr int cells = 32;
+        const float step = span_ / cells, pixel = b.w / cells;
+        for (int z = 0; z < cells; ++z)
+            for (int x = 0; x < cells; ++x) {
+                const float px = origin.x + (x + 0.5f) * step, pz = origin.z + (z + 0.5f) * step;
+                if (px < 0 || px >= 4096 || pz < 0 || pz >= 4096) continue;
+                const float h = scene.groundHeight(px, pz);
+                const Surface* surface = scene.surfaceAt(px, pz);
+                const int shade = std::clamp(int(73 + h * 0.29f + 3 * (h - scene.groundHeight(px - step * 0.5f, pz))), 35, 155);
+                const uint32_t land = (uint32_t(shade * 4 / 5) << 24) | (uint32_t(shade) << 16) | (uint32_t(shade * 3 / 4) << 8) | 0xffu;
+                const uint32_t color = surface && surface->damage > 0 ? 0x954b31ffu
+                    : scene.mission().hasWater && h < scene.waterLevel() ? 0x204866ffu : land;
+                hud.rect(b.x + x * pixel, b.y + z * pixel, pixel, pixel, color);
+            }
+    } else {
+        // Ship decks and station hulls expose their walkable surfaces through the scene's hull graphs.
+        const float nodeSize = std::clamp(7.f * b.w / span_, 1.5f * s, 7.f * s);
+        for (const auto& graph : scene.walkGraphs())
+            for (const Vec3& node : graph.nodes) {
+                const float x = b.x + (node.x - origin.x) * b.w / span_;
+                const float y = b.y + (node.z - origin.z) * b.h / span_;
+                if (b.contains(x - nodeSize, y - nodeSize) && b.contains(x + nodeSize, y + nodeSize))
+                    hud.rect(x - nodeSize * 0.5f, y - nodeSize * 0.5f, nodeSize, nodeSize, 0x658391ffu);
+            }
+    }
+    for (int i = 1; i < 8; ++i) {
+        float d = b.w * float(i) / 8;
+        hud.rect(b.x + d, b.y, s, b.h, 0x8bd0dc22u);
+        hud.rect(b.x, b.y + d, b.w, s, 0x8bd0dc22u);
+    }
+    hud.frame(b.x, b.y, b.w, b.h, 0x52828dffu, s);
+    hud.text(b.x + 6 * s, b.y + 5 * s, "N", accent, s);
+    for (const Marker& marker : markers) {
+        const float x = b.x + (marker.position.x - origin.x) * b.w / span_;
+        const float y = b.y + (marker.position.z - origin.z) * b.h / span_;
+        if (x < b.x + 8 * s || x > b.x + b.w - 8 * s || y < b.y + 8 * s || y > b.y + b.h - 8 * s) continue;
+        hud.rect(x - 3 * s, y - 3 * s, 6 * s, 6 * s, marker.color);
+        if (marker.selected) hud.frame(x - 7 * s, y - 7 * s, 14 * s, 14 * s, text, s);
+        if (!marker.label.empty()) {
+            const auto lines = hud.wrapText(marker.label, b.w - 4 * s, 0.72f * s);
+            const std::string& label = lines.front();
+            const float labelX = std::clamp(x + 8 * s, b.x + s, b.x + b.w - hud.textWidth(label, 0.72f * s) - s);
+            hud.text(labelX, y - 8 * s, label, marker.color, 0.72f * s);
+        }
+    }
+    const int lastButton = settings.empty() ? Close : int(settings.size()) - 1;
+    float statusY = l.button(lastButton).y + 29 * s;
+    for (const auto& line : hud.wrapText(status, l.panel.w, 0.72f * s)) {
+        hud.text(l.panel.x, statusY, line, accent, 0.72f * s);
+        statusY += 13 * s;
+    }
+
+    hud.text(l.panel.x, l.panel.y + 3 * s, settings.empty() ? "SQUAD ORDERS" : "COMBAT SETTINGS", accent, 0.9f * s);
+    const std::string labels[] = {recipient, placement == Placement::Move ? "SELECT DESTINATION" : "MOVE", "ATTACK TARGET",
+                                  placement == Placement::Defend ? "SELECT DEFENCE POINT" : "DEFEND",
+                                  "HOLD GROUND", "REGROUP", "FIRE AT WILL", "GO TO NAV POINT",
+                                  placement == Placement::Nav ? "SELECT NAV LOCATION" : "SET NAV POINT", "CENTER MAP",
+                                  "COMBAT SETTINGS", placement == Placement::Scout ? "SELECT SCOUT POINT" : "SCOUT", "RETURN TO GEAR"};
+    for (int i = 0; i <= lastButton; ++i) {
+        const Box q = l.button(i);
+        const std::string& label = settings.empty() ? labels[i] : settings[size_t(i)];
+        const bool hot = q.contains(mouseX, mouseY) || (placement == Placement::Move && i == Move) ||
+                         (placement == Placement::Nav && i == SetNav) || (placement == Placement::Defend && i == Defend) ||
+                         (placement == Placement::Scout && i == Scout);
+        hud.rect(q.x, q.y, q.w, q.h, hot ? 0x2c5465ffu : 0x152a37ffu);
+        hud.frame(q.x, q.y, q.w, q.h, hot ? accent : 0x416573ffu, s);
+        const float font = std::min(0.8f * s, 0.8f * s * (q.w - 12 * s) / hud.textWidth(label, 0.8f * s));
+        hud.text(q.x + 6 * s, q.y + (q.h - hud.lineHeight(font)) * 0.5f, label, text, font);
+    }
+    hud.text(b.x, b.y + b.h + 10 * s, "WHEEL  ZOOM    ARROWS  PAN    RIGHT CLICK  REMOVE YOUR NAV", text, 0.62f * s);
+    if (mouseX >= 0 && mouseY >= 0) {
+        hud.rect(mouseX - 5 * s, mouseY - s, 11 * s, 2 * s, text);
+        hud.rect(mouseX - s, mouseY - 5 * s, 2 * s, 11 * s, text);
     }
 }
 

@@ -164,6 +164,7 @@ bool ScriptSystem::load(const Mission& m, std::string* err) {
     }
     for (auto& o : objectives) o = Objective{};
     for (auto& c : checkpoints) c = Checkpoint{};
+    tacticalAccess = true;
     selectedCheckpoint = -1;
     cinematicMode = false;
     allowCinematicCombat = false;
@@ -327,13 +328,34 @@ bool ScriptSystem::checkpointPosition(int id, float out[3]) {
     return true;
 }
 
+bool ScriptSystem::addNavPoint(float x, float y, float z) {
+    // Use free slots at the end of the table so scripted checkpoints keep their IDs.
+    for (int i = 25; i >= 0; --i) {
+        if (checkpoints[i].active) continue;
+        checkpoints[i] = {true, {x, y, z}, -1, std::string("NAV ") + char('A' + i), true};
+        selectedCheckpoint = i;
+        return true;
+    }
+    return false;
+}
+
+void ScriptSystem::removeNavPoint(int id) {
+    if (id < 0 || id >= 26 || !checkpoints[id].userPlaced) return;
+    checkpoints[id] = Checkpoint{};
+    if (selectedCheckpoint == id) {
+        selectedCheckpoint = -1;
+        stepCheckpoint(1);
+    }
+}
+
 void ScriptSystem::selectCheckpoint(int id) {
     if (id >= 0 && id < 26 && checkpoints[id].active) selectedCheckpoint = id;
 }
 
 void ScriptSystem::stepCheckpoint(int dir) {
+    const int start = selectedCheckpoint >= 0 ? selectedCheckpoint : dir > 0 ? -1 : 0;
     for (int k = 1; k <= 26; k++) {
-        int id = ((selectedCheckpoint < 0 ? 0 : selectedCheckpoint) + dir * k + 26 * 2) % 26;
+        int id = (start + dir * k + 26 * 2) % 26;
         if (checkpoints[id].active) {
             selectedCheckpoint = id;
             return;
@@ -635,11 +657,12 @@ void ScriptSystem::bindBuiltins() {
     // SetSmoking(unit, level) (FUN_100d3a40 / FUN_100d3a80): unit +0xbe0; 0 = none, 1 light, 2 heavy smoke.
     V::bind("SetSmoking", 0, [](V& vm, const uint8_t* t, ScriptValue&) { g_sys->world().setSmoking(unitRef(vm, argI(t, 8)), argI(t, 4)); });
     V::bind("SetSmoking", 1, [](V& vm, const uint8_t* t, ScriptValue&) { g_sys->world().setSmoking(unitName(vm, t, 8), argI(t, 4)); });
+    // ActivateTacticalAccess (FUN_100d4070 -> FUN_10092f60) sets the tactical map access flag (+0x611).
+    V::bind("ActivateTacticalAccess", 0, [](V&, const uint8_t* t, ScriptValue&) { g_sys->tacticalAccess = argI(t, 4) != 0; });
     // Accepted without effect in the port:
-    //  ActivateTacticalAccess (FUN_100d4070) enables the tactical map view (+0x611), which the port doesn't have;
     //  SetMoveAvoid (FUN_100d3f90) unit flag 0x10000 that nothing in the sim reads; SaveMission (FUN_100d4380) calls
     //  FUN_1008db90, which only returns 1; Defend (FUN_100d8b10) is an empty function in the original.
-    for (const char* n : {"ActivateTacticalAccess", "SetTacticalClass", "SetTactic",
+    for (const char* n : {"SetTacticalClass", "SetTactic",
                           "BestTactic", "SquadCombatTactic", "SquadNonCombatTactic", "ChangeWeapon", "SetMoveAvoid",
                           "SaveMission", "Defend"})
         for (int ov = 0; ov < 3; ov++) V::bind(n, ov, [](V&, const uint8_t*, ScriptValue&) {});
@@ -716,6 +739,7 @@ void ScriptSystem::bindBuiltins() {
         if (id < 0 || id >= 26) return;
         auto& c = g_sys->checkpoints[id];
         c.active = true, c.unit = unit;
+        c.userPlaced = false;
         c.pos[0] = argF(t, 0x18), c.pos[1] = argF(t, 0x14), c.pos[2] = argF(t, 0x10);
         c.label = label.empty() ? "CHECK " + std::to_string(id) : label;
         g_sys->selectedCheckpoint = id;

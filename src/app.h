@@ -37,6 +37,7 @@ struct AppContext {
     int width = 1280, height = 720;
     std::string data, musicDir, prefDir;  // prefDir ends with a separator
     Settings settings;
+    Joysticks joysticks;
     bool quit = false;                    // window closed
     void applyVolumes() {
         audio.masterVolume = 1.f;

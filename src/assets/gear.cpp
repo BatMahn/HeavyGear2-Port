@@ -69,13 +69,16 @@ bool parseGearDef(const uint8_t* p, size_t n, GearDef& g) {
                 }
                 break;
             }
-            case 0xa2: {  // Hard_Point: '{' Frame '}' then HPn weapon pairs
+            case 0xa2: {  // Hard_Point: count, '{', then HPn, weapon keyword and master table index
                 Reader b = block(r);
-                for (uint32_t k = b.u32(); b.ok() && k != 0; k = b.u32()) {
-                    if (k >= 0xa4 && k <= 0xac && b.ok(8)) {
-                        int w = b.i32(), ammo = b.i32();
-                        g.hardpoints.push_back({int(k - 0xa4 + 1), w, ammo});
-                    }
+                if (!b.ok(8)) break;
+                const uint32_t count = b.u32();
+                if (b.u32() != 1 || count > b.left() / 12) break;
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t slot = b.u32();
+                    const int weapon = b.i32(), definition = b.i32();
+                    if (slot >= 0xa4 && slot <= 0xac)
+                        g.hardpoints.push_back({int(slot - 0xa4 + 1), weapon, definition});
                 }
                 break;
             }

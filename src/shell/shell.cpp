@@ -230,6 +230,7 @@ void Shell::run() {
         }
         frameNo++;
         while (SDL_PollEvent(&ev)) {
+            app_.joysticks.event(ev);
             if (bindCapture_ && captureBinding(ev)) continue;  // the controls screen waits for a key or button
             switch (ev.type) {
                 case SDL_EVENT_QUIT: quit_ = true; break;
@@ -535,6 +536,30 @@ void Shell::graphicsOptions() {
     }
 }
 
+void Shell::openBindingProfile(bool save) {
+    if (bindDialog_) return;
+    bindCapture_ = false;
+    bindDialog_ = std::make_shared<BindingDialog>();
+    bindDialog_->save = save;
+    std::string dir = app_.data + "/Shell/Bindings/";
+    SDL_PathInfo info{};
+    if (!SDL_GetPathInfo(dir.c_str(), &info) || info.type != SDL_PATHTYPE_DIRECTORY)
+        dir = app_.data + "/../data_e/Shell/Bindings/";
+    if (!SDL_GetPathInfo(dir.c_str(), &info) || info.type != SDL_PATHTYPE_DIRECTORY)
+        dir = app_.prefDir;
+    auto callback = [](void* data, const char* const* files, int) {
+        std::unique_ptr<std::shared_ptr<BindingDialog>> handle(static_cast<std::shared_ptr<BindingDialog>*>(data));
+        BindingDialog& dialog = **handle;
+        if (!files) dialog.error = SDL_GetError();
+        else if (files[0]) dialog.path = files[0];
+        dialog.done.store(true, std::memory_order_release);
+    };
+    auto* handle = new std::shared_ptr<BindingDialog>(bindDialog_);
+    static const SDL_DialogFileFilter filters[] = {{"Binding profiles", "cfg;DFF;dff;DFT;dft"}, {"All files", "*"}};
+    if (save) SDL_ShowSaveFileDialog(callback, handle, app_.win, filters, 2, dir.c_str());
+    else SDL_ShowOpenFileDialog(callback, handle, app_.win, filters, 2, dir.c_str(), false);
+}
+
 void Shell::controls() {
     // bindings_config_window (BINDINGS.LDL; shell.dll string table at 0x101f952c): the four categories, the command /
     // keystroke list, Bind (the next key or mouse button, with Ctrl / Alt / Shift held as its LINK), Undo, Clear
@@ -543,6 +568,24 @@ void Shell::controls() {
     const std::string b = "bindings_config_window.bkgnd.";
     Bindings& bs = app_.settings.bindings;
     if (!bindEditing_) bindSaved_ = bs, invertSaved_ = app_.settings.invertMouse, bindEditing_ = true, bindCapture_ = false;
+    if (bindDialog_ && bindDialog_->done.load(std::memory_order_acquire)) {
+        const auto dialog = std::move(bindDialog_);
+        std::string error = dialog->error;
+        if (!dialog->path.empty()) {
+            if (dialog->save) {
+                std::ofstream file(dialog->path);
+                if (bs.list.empty()) file << "bindings=empty\n";
+                else for (const auto& row : bs.serialize()) file << "bind=" << row << '\n';
+                file.close();
+                if (!file) error = "Could not save the binding profile.";
+            } else {
+                Bytes data;
+                if (!readFile(dialog->path, data) || !bs.importProfile(std::string(data.begin(), data.end())))
+                    error = "This file contains no recognized bindings.";
+            }
+        }
+        if (!error.empty()) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Binding profiles", error.c_str(), app_.win);
+    }
     std::vector<Cmd> cmds;
     for (int i = 0; i < int(Cmd::Count); i++)
         if (Bindings::info(Cmd(i)).category == bindCat_) cmds.push_back(Cmd(i));
@@ -554,7 +597,7 @@ void Shell::controls() {
     for (const Binding& x : bs.list)
         if (x.cmd == sel)
             for (const Binding& o : bs.list)
-                if (o.cmd != sel && o.kind == x.kind && o.code == x.code && o.link == x.link) conflictWith = Bindings::info(o.cmd).name;
+                if (o.cmd != sel && Bindings::sameControl(o, x) && o.link == x.link) conflictWith = Bindings::info(o.cmd).name;
     static const char* cats[] = {"movement", "targeting_hud", "squad_network", "misc"};
     for (int i = 0; i < 4; i++) ui_.selected[b + cats[i]] = i == bindCat_;
     ui_.selected[b + "bind_switch.bind"] = bindCapture_;
@@ -563,8 +606,8 @@ void Shell::controls() {
     if (!conflictWith.empty()) ui_.text[b + "conflict_text"] = conflictWith;  // the command sharing the key
     ui_.disabled[b + "clear_conflict"] = conflictWith.empty();
     ui_.disabled[b + "clear_selected"] = bs.first(sel) == nullptr;
-    // not in the port: the control-set files (Load / Save), the key picker dialog and the axis invert switch
-    ui_.disabled[b + "load"] = ui_.disabled[b + "save"] = ui_.disabled[b + "bindings_keys"] = true;
+    ui_.disabled[b + "load"] = ui_.disabled[b + "save"] = bool(bindDialog_);
+    ui_.disabled[b + "bindings_keys"] = true;
     // Invert Mouse Y (Target ReticleY), and the Reversed switch of the selected axis command
     ui_.text[b + "invert_mouse_y"] = app_.settings.invertMouse ? "Invert On" : "Invert Off";
     bool reversed = false;
@@ -596,7 +639,7 @@ void Shell::controls() {
     std::vector<std::string> names, keys;
     for (Cmd c : cmds) {
         names.push_back(Bindings::info(c).name);
-        keys.push_back(bindCapture_ && c == sel ? "PRESS A KEY" : bs.describe(c));
+        keys.push_back(bindCapture_ && c == sel ? "PRESS OR MOVE" : bs.describe(c));
     }
     {
         UiRect lr = ui_.rectOf(b + "bindingslb");
@@ -616,24 +659,26 @@ void Shell::controls() {
         for (Binding& x : bs.list)
             if (x.cmd == sel) x.reverse = !reversed;
     }
+    else if (ui_.clicked(b + "load")) openBindingProfile(false);
+    else if (ui_.clicked(b + "save")) openBindingProfile(true);
     else if (ui_.clicked(b + "undo")) bs = bindSaved_, app_.settings.invertMouse = invertSaved_;
     else if (ui_.clicked(b + "clear_conflict") && !conflictWith.empty()) {
         std::vector<Binding> keep;
         for (const Binding& o : bs.list) {
             bool clash = false;
             for (const Binding& x : bs.list)
-                if (x.cmd == sel && o.cmd != sel && o.kind == x.kind && o.code == x.code && o.link == x.link) clash = true;
+                if (x.cmd == sel && o.cmd != sel && Bindings::sameControl(o, x) && o.link == x.link) clash = true;
             if (!clash) keep.push_back(o);
         }
         bs.list = keep;
     } else if (ui_.clicked(b + "clear_selected")) bs.clear(sel);
     else if (ui_.clicked(b + "clear_all")) bs.list.clear();
     else if (ui_.clicked(b + "reset_default")) bs.setDefaults();
-    else if (ui_.clicked(b + "accept")) {
+    else if (!bindDialog_ && ui_.clicked(b + "accept")) {
         bindEditing_ = bindCapture_ = false;
         app_.settings.save(app_.prefDir + "settings.cfg");
         go(Scr::Options);
-    } else if (ui_.clicked(b + "main_menu") || (!bindCapture_ && ui_.keyPressed(SDLK_ESCAPE))) {
+    } else if (!bindDialog_ && (ui_.clicked(b + "main_menu") || (!bindCapture_ && ui_.keyPressed(SDLK_ESCAPE)))) {
         bindEditing_ = bindCapture_ = false;
         bs = bindSaved_, app_.settings.invertMouse = invertSaved_;
         go(Scr::Options);
@@ -641,10 +686,14 @@ void Shell::controls() {
 }
 
 bool Shell::captureBinding(const SDL_Event& ev) {
-    // the next key or mouse button becomes the selected command's binding (Esc cancels); Ctrl / Alt / Shift alone wait
-    // for the key they link
+    std::vector<Cmd> cmds;
+    for (int i = 0; i < int(Cmd::Count); i++)
+        if (Bindings::info(Cmd(i)).category == bindCat_) cmds.push_back(Cmd(i));
+    if (bindSel_ < 0 || bindSel_ >= int(cmds.size())) return bindCapture_ = false, true;
+    const Cmd sel = cmds[size_t(bindSel_)];
+    const bool aimingAxis = sel == Cmd::ReticleX || sel == Cmd::ReticleY;
     Binding nb;
-    SDL_Keymod mod;
+    SDL_Keymod mod = SDL_GetModState();
     if (ev.type == SDL_EVENT_KEY_DOWN) {
         if (ev.key.repeat) return true;
         SDL_Scancode sc = ev.key.scancode;
@@ -660,23 +709,18 @@ bool Shell::captureBinding(const SDL_Event& ev) {
         int bt = ev.button.button;
         if (bt < SDL_BUTTON_MIDDLE || bt > SDL_BUTTON_X2) return true;
         nb.kind = Binding::MouseButton, nb.code = bt == SDL_BUTTON_RIGHT ? 1 : bt == SDL_BUTTON_MIDDLE ? 2 : bt == SDL_BUTTON_X1 ? 3 : 4;
-        mod = SDL_GetModState();
-    } else {
+    } else if (!app_.joysticks.capture(ev, aimingAxis, nb)) {
         return false;
     }
     nb.link = (mod & SDL_KMOD_CTRL) ? 1 : (mod & SDL_KMOD_ALT) ? 2 : (mod & SDL_KMOD_SHIFT) ? 3 : 0;
-    std::vector<Cmd> cmds;
-    for (int i = 0; i < int(Cmd::Count); i++)
-        if (Bindings::info(Cmd(i)).category == bindCat_) cmds.push_back(Cmd(i));
-    if (bindSel_ < 0 || bindSel_ >= int(cmds.size())) return bindCapture_ = false, true;
     Bindings& bs = app_.settings.bindings;
-    Cmd sel = cmds[size_t(bindSel_)];
     nb.cmd = sel;
     if (const Binding* f = bs.first(sel)) nb.sens = f->sens;
-    // a key or button replaces the command's keys and buttons (a mouse axis stays)
+    // Capturing a joystick input keeps the keyboard and mouse alternatives, and vice versa.
+    const bool joystick = nb.kind >= Binding::JoystickButton;
     std::vector<Binding> keep;
     for (const Binding& o : bs.list)
-        if (o.cmd != sel || o.kind == Binding::MouseAxis) keep.push_back(o);
+        if (o.cmd != sel || o.kind == Binding::MouseAxis || (o.kind >= Binding::JoystickButton) != joystick) keep.push_back(o);
     keep.push_back(nb);
     bs.list = keep;
     bindCapture_ = false;

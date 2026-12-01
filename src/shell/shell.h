@@ -2,6 +2,7 @@
 // squad and gear selection, debriefings, autosaves), historical and training missions, and instant action.
 // Screens are composed from the LDL layout parts and drawn on the original artwork.
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,7 @@ private:
     void soundOptions();
     void graphicsOptions();
     void controls();
+    void openBindingProfile(bool save);
     void credits();
     void pilots();
     void loadGame();
@@ -158,6 +160,12 @@ private:
     // (Undo / Main Menu), waiting for the key to bind
     int bindCat_ = 0, bindSel_ = 0, bindScroll_ = 0;
     bool bindEditing_ = false, bindCapture_ = false;
+    struct BindingDialog {
+        std::atomic<bool> done{false};
+        std::string path, error;
+        bool save = false;
+    };
+    std::shared_ptr<BindingDialog> bindDialog_;
     Bindings bindSaved_;
     bool invertSaved_ = false;
     bool captureBinding(const SDL_Event& ev);

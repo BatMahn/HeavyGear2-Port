@@ -854,16 +854,20 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             if (scene.frameWorld(player.object(), "pov", pov)) at += pov - eye, eye = pov;
         }
     };
-    auto aimPoint = [&](Vec3& muzzle, Vec3& aim) {
+    auto reticleRay = [&](Vec3& eye, Vec3& direction) {
         // the reticle's direction (FUN_10117fb0: yaw = 30 x reticle X, pitch = 20 x reticle Y degrees, stored on the
         // weapon at +0x1e8 / +0x1ec) from the pilot's eye (the model's pov frame), whatever the view
-        Vec3 eye, at;
+        Vec3 at;
         float facing = player.yaw() + player.twist - player.legAngle();
         player.cockpitCamera(eye, at, 0.f, player.twist - player.legAngle());
         Vec3 pov;
         if (scene.frameWorld(player.object(), "pov", pov)) eye = pov;
         float yaw = facing - std::clamp(reticleX, -1.f, 1.f) * 30.f * kDeg, pitch = std::clamp(reticleY, -1.f, 1.f) * 20.f * kDeg;
-        Vec3 dir(-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch));
+        direction = Vec3(-std::sin(yaw) * std::cos(pitch), std::sin(pitch), -std::cos(yaw) * std::cos(pitch));
+    };
+    auto aimPoint = [&](Vec3& muzzle, Vec3& aim) {
+        Vec3 eye, dir;
+        reticleRay(eye, dir);
         if (!combat.muzzle(player.object(), muzzle))
             muzzle = player.position() + Vec3(0, 5.f, 0) + Vec3(-std::sin(player.yaw()), 0, -std::cos(player.yaw())) * 2.f;
         // shots converge where the reticle's line meets the ground, else 300 m out (the port's convergence range)
@@ -899,6 +903,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         return fp;
     };
     Hud hud;
+    std::optional<Vec3> laserPoint;
+    bool laserAiming = false, setLaserNav = false, grenadeRequested = false;
     float missionClock = 0;
     std::string damageMsg;
     float damageMsgUntil = 0;
@@ -976,34 +982,182 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     };
     // squad commands (Defaults.dft: Ctrl+T attack my target, Ctrl+D defend my target, Ctrl+S hold ground, Ctrl+R
     // regroup, Ctrl+A fire at will, Ctrl+G go to the selected nav point)
-    auto issueOrder = [&](int k) {
-        if (getenv("HG2_TACDBG")) SDL_Log("issueOrder %d squad %d", k, ai.squadSize(player.object()));
-        if (ai.squadSize(player.object()) <= 0 || k < 0 || k > 5) return;
+    static const char* const orderNames[] = {"ATTACK", "DEFEND", "HOLD GROUND", "REGROUP", "FIRE AT WILL", "GO TO NAV POINT", "SCOUT"};
+    auto squadAvailable = [&](int group, int member) {
+        if (ai.squadSize(player.object(), group, member) <= 0) {
+            banner = "NO SQUAD MEMBERS AVAILABLE", bannerUntil = scripts.time() + 1.5f;
+            return false;
+        }
         if (!combat.commsOk(player.object())) {
             banner = "COMMS DOWN", bannerUntil = scripts.time() + 1.5f;
-            return;
+            return false;
         }
-        static const char* names[] = {"ATTACK MY TARGET", "DEFEND MY TARGET", "HOLD GROUND", "REGROUP", "FIRE AT WILL", "GO TO NAV POINT"};
+        return true;
+    };
+    enum { currentTarget = -2 };
+    auto issueOrder = [&](int k, int group = -1, int member = -1, const Vec3* destination = nullptr, int target = currentTarget) {
+        if (k < 0 || k >= int(std::size(orderNames)) || !squadAvailable(group, member)) return;
+        if (target == currentTarget) target = userTarget;
         int order = k == 0 ? AiSystem::OrderAttack : k == 1 ? AiSystem::OrderDefend : k == 2 ? AiSystem::OrderHold
-                  : k == 3 ? AiSystem::OrderRegroup : k == 4 ? AiSystem::OrderFireAtWill : AiSystem::OrderGoto;
+                  : k == 3 ? AiSystem::OrderRegroup : k == 4 ? AiSystem::OrderFireAtWill : k == 5 ? AiSystem::OrderGoto : AiSystem::OrderScout;
         int obj = -1;
         Vec3 pos = player.position();
         bool ok = true;
-        if (order == AiSystem::OrderAttack) obj = userTarget, ok = obj >= 0;
-        if (order == AiSystem::OrderDefend) obj = userTarget >= 0 ? userTarget : player.object();
+        if (order == AiSystem::OrderAttack) obj = target, ok = targetable(obj, false);
+        if (order == AiSystem::OrderDefend && !destination) obj = target >= 0 ? target : player.object(), ok = combat.alive(obj);
+        if (destination) pos = *destination;
         if (order == AiSystem::OrderGoto) {
-            int cp = scripts.selectedCheckpoint;
-            ok = cp >= 0;
-            if (ok) pos = Vec3(scripts.checkpoints[cp].pos[0], 0, scripts.checkpoints[cp].pos[2]);
+            float cp[3];
+            ok = destination || scripts.checkpointPosition(scripts.selectedCheckpoint, cp);
+            if (ok) pos = destination ? *destination : Vec3(cp[0], cp[1], cp[2]);
         }
         if (ok) {
-            ai.squadOrder(player.object(), order, obj, pos);
-            banner = std::string("SQUAD: ") + names[k], bannerUntil = scripts.time() + 2.f;
+            ai.squadOrder(player.object(), order, obj, pos, group, member);
+            banner = destination && order == AiSystem::OrderGoto ? "SQUAD: MOVE" : std::string("SQUAD: ") + orderNames[k];
+            bannerUntil = scripts.time() + 2.f;
             if (audio) audio->play("general.wav", 0.6f);
         } else {
             banner = order == AiSystem::OrderGoto ? "NO NAV POINT SELECTED" : "NO TARGET", bannerUntil = scripts.time() + 1.5f;
         }
         if (getenv("HG2_TACDBG")) SDL_Log("squad order %d: %s (%.0f,%.0f)", order, banner.c_str(), pos.x, pos.z);
+    };
+    TacticalMap tacticalMap;
+    TacticalMap::Placement mapPlacement = TacticalMap::Placement::None;
+    bool mapOpen = false, mapSettings = false, goalsOpen = false;
+    enum class Orders { Closed, Recipient, Action, Attack, Defend, Checkpoint, Settings, Engagement, Tactics, Spacing };
+    Orders orders = Orders::Closed;
+    int orderGroup = -1, orderMember = -1;
+    enum class HudDisplay { Full, Instruments, Hidden };
+    HudDisplay hudDisplay = HudDisplay::Full;
+    static constexpr uint32_t hudPalette[] = {0xffffffffu, 0xfff003ffu, 0x0337ffffu, 0xd20004ffu, 0x32ff03ffu, 0x000000ffu, 0xd77400ffu};
+    int hudColor = 4;
+    int radarRange = 300;
+    auto cycleRadar = [&]() {
+        if (!combat.sensorsOk(player.object())) return;
+        radarRange = radarRange < 400 ? radarRange + 50 : 50;
+        combat.setSensorReach(player.object(), float(radarRange));
+    };
+    int goalsScroll = 0, mapRecipient = 0;
+    float mapMouseX = -1, mapMouseY = -1;
+    auto mapMarkers = [&]() {
+        std::vector<TacticalMap::Marker> marks;
+        if (!player.active()) return marks;
+        marks.push_back({player.position(), 0x91eeffffu, "YOU"});
+        for (int i = 0; i < 26; ++i) {
+            float p[3];
+            if (!scripts.checkpointPosition(i, p)) continue;
+            marks.push_back({Vec3(p[0], p[1], p[2]), 0xffd36affu, scripts.checkpoints[i].label,
+                             scripts.selectedCheckpoint == i, i});
+        }
+        const auto& objects = scene.mission().objects;
+        const bool canTrackHostiles = combat.sensorsOk(player.object()) && !combat.radarJammed(player.object());
+        for (size_t i = 0; i < objects.size(); ++i) {
+            bool friendly = objects[i].team == userTeam;
+            if (!friendly && !canTrackHostiles) continue;
+            Vec3 p;
+            if (!targetable(int(i), friendly) || !scene.objectPosition(int(i), p)) continue;
+            std::string label;
+            auto it = std::find(mates.begin(), mates.end(), int(i));
+            if (it != mates.end()) label = setup.squad[size_t(it - mates.begin())].name;
+            marks.push_back({p, friendly ? 0x8aefa1ffu : 0xff8474ffu, label, userTarget == int(i), -1, int(i)});
+        }
+        return marks;
+    };
+    auto mapRecipientName = [&]() -> std::string {
+        if (mapRecipient == 0) return "ENTIRE SQUAD";
+        if (mapRecipient <= 2) return mapRecipient == 1 ? "ALPHA TEAM" : "BRAVO TEAM";
+        return setup.squad[size_t(mapRecipient - 3)].name;
+    };
+    auto mapGroup = [&]() { return mapRecipient == 1 || mapRecipient == 2 ? mapRecipient - 1 : -1; };
+    auto mapMember = [&]() { return mapRecipient >= 3 ? mates[size_t(mapRecipient - 3)] : -1; };
+    auto mapOrder = [&](int k, const Vec3* destination = nullptr) { issueOrder(k, mapGroup(), mapMember(), destination); };
+    static const char* const formationNames[] = {"Line abreast", "Semi circle", "Column", "Staggered column", "Vee",
+                                                  "Wedge", "Echelon left 1", "Echelon right 1", "Echelon left 2", "Echelon right 2"};
+    auto orderItems = [&](Orders page) -> std::vector<std::string> {
+        switch (page) {
+            case Orders::Recipient: return {"Squad", "Red fire team", "Squadmate 1", "Squadmate 2",
+                                             "Blue fire team", "Squadmate 3", "Squadmate 4"};
+            case Orders::Action: return {"Regroup", "Attack", "Defend", "Hold ground", "Go to checkpoint", "Combat settings"};
+            case Orders::Attack: return {"My target", "Closest target", "Weakest target", "Strongest target"};
+            case Orders::Defend: return {"My target", "Weakest friendly", "Closest friendly"};
+            case Orders::Checkpoint: return {"Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"};
+            case Orders::Settings: return {"Engagement", "Tactics", "Formation spacing"};
+            case Orders::Engagement: return {"Fire at will", "Return fire", "Hold fire"};
+            case Orders::Tactics: return {"Auto", "Assault front", "Flank left", "Flank right"};
+            case Orders::Spacing: return {"Tight", "Normal", "Wide"};
+            default: return {};
+        }
+    };
+    auto squadTarget = [&](int choice, bool friendly) {
+        if (choice == 0) return userTarget;
+        const auto known = contacts(friendly);
+        if (known.empty()) return -1;
+        if (choice == 1) return known.front().second;
+        int target = known.front().second;
+        float best = combat.hitpoints(target) + combat.firepower(target);
+        for (const auto& entry : known) {
+            const float strength = combat.hitpoints(entry.second) + combat.firepower(entry.second);
+            if (choice == 2 ? strength < best : strength > best) best = strength, target = entry.second;
+        }
+        return target;
+    };
+    auto settingsLabels = [&]() -> std::vector<std::string> {
+        if (!mapSettings) return {};
+        const auto settings = ai.squadSettings(player.object(), mapGroup(), mapMember());
+        auto label = [&](const char* name, Orders page, int value) {
+            return std::string(name) + (value >= 0 ? orderItems(page)[size_t(value)] : "Mixed");
+        };
+        return {mapRecipientName(), label("Engage  ", Orders::Engagement, settings.engagement),
+                label("Tactics  ", Orders::Tactics, settings.tactic),
+                settings.formation >= 0 ? formationNames[settings.formation] : "Formation  Mixed",
+                label("Spacing  ", Orders::Spacing, settings.spacing), "BACK TO ORDERS"};
+    };
+    auto chooseOrder = [&](int choice) {
+        if (choice < 0 || size_t(choice) >= orderItems(orders).size()) return;
+        const Orders page = orders;
+        orders = Orders::Closed;
+        switch (page) {
+            case Orders::Recipient: {
+                orderGroup = choice == 1 ? 0 : choice == 4 ? 1 : -1;
+                const int slot = choice == 2 ? 0 : choice == 3 ? 1 : choice == 5 ? 2 : choice == 6 ? 3 : -1;
+                if (slot >= int(mates.size())) {
+                    banner = "SQUADMATE UNAVAILABLE", bannerUntil = scripts.time() + 1.5f;
+                    return;
+                }
+                orderMember = slot >= 0 ? mates[size_t(slot)] : -1;
+                if (squadAvailable(orderGroup, orderMember)) orders = Orders::Action;
+                return;
+            }
+            case Orders::Action:
+                if (choice == 0 || choice == 3) issueOrder(choice == 0 ? 3 : 2, orderGroup, orderMember);
+                else orders = choice == 1 ? Orders::Attack : choice == 2 ? Orders::Defend : choice == 4 ? Orders::Checkpoint : Orders::Settings;
+                return;
+            case Orders::Attack: issueOrder(0, orderGroup, orderMember, nullptr, squadTarget(choice, false)); return;
+            case Orders::Defend: issueOrder(1, orderGroup, orderMember, nullptr, squadTarget(choice ? 3 - choice : 0, true)); return;
+            case Orders::Checkpoint: {
+                float p[3];
+                if (scripts.checkpointPosition(choice, p)) {
+                    const Vec3 destination(p[0], p[1], p[2]);
+                    issueOrder(5, orderGroup, orderMember, &destination);
+                } else {
+                    banner = "CHECKPOINT UNAVAILABLE", bannerUntil = scripts.time() + 1.5f;
+                }
+                return;
+            }
+            case Orders::Settings: orders = choice == 0 ? Orders::Engagement : choice == 1 ? Orders::Tactics : Orders::Spacing; return;
+            default: break;
+        }
+        if (!squadAvailable(orderGroup, orderMember)) return;
+        if (page == Orders::Engagement) ai.squadEngagement(player.object(), AiSystem::Engagement(choice), orderGroup, orderMember);
+        if (page == Orders::Tactics) ai.squadTactic(player.object(), AiSystem::SquadTactic(choice), orderGroup, orderMember);
+        if (page == Orders::Spacing) {
+            const auto mate = std::find(mates.begin(), mates.end(), orderMember);
+            const int group = mate == mates.end() ? orderGroup : int(mate - mates.begin()) % 2;
+            ai.squadSeparation(player.object(), float(32 << choice), group);
+        }
+        banner = orderItems(page)[size_t(choice)];
+        bannerUntil = scripts.time() + 2.f;
+        if (getenv("HG2_TACDBG")) SDL_Log("squad setting %s (group %d, member %d)", banner.c_str(), orderGroup, orderMember);
     };
     auto updateFlyers = [&](float dt) {
         for (auto it = world.flyers.begin(); it != world.flyers.end();) {
@@ -1075,10 +1229,17 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         float s = std::max(1.f, float(H) / 720.f);
         const uint32_t green = 0x7cff8cffu, amber = 0xffc040ffu, red = 0xff4030ffu, dim = 0x00000090u;
         bool cine = scripts.cinematic.active || scripts.cinematicMode;
+        if (mapOpen && player.active() && !cine) {
+            tacticalMap.draw(hud, scene, mapMarkers(), mapRecipientName(), mapPlacement, mapMouseX, mapMouseY,
+                             scripts.time() < bannerUntil ? banner : std::string{}, settingsLabels());
+            r.setOverlay(hud.vertices());
+            return;
+        }
         if (cine) {  // letterbox during scripted camera work
             hud.rect(0, 0, float(W), H * 0.1f, 0x000000ffu), hud.rect(0, H * 0.9f, float(W), H * 0.1f + 1, 0x000000ffu);
         }
-        if (player.active() && chase && !cine) {
+        const uint32_t instrument = setup.net ? green : hudPalette[hudColor];
+        if (player.active() && chase && !cine && hudDisplay != HudDisplay::Hidden) {
             // aim reticle: project the aim point
             Vec3 mz, aim;
             aimPoint(mz, aim);
@@ -1086,13 +1247,25 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             float x = aim.x * vp.m[0][0] + aim.y * vp.m[1][0] + aim.z * vp.m[2][0] + vp.m[3][0];
             float y = aim.x * vp.m[0][1] + aim.y * vp.m[1][1] + aim.z * vp.m[2][1] + vp.m[3][1];
             float w = aim.x * vp.m[0][3] + aim.y * vp.m[1][3] + aim.z * vp.m[2][3] + vp.m[3][3];
-            if (w > 0.1f) {
+            if (hudDisplay == HudDisplay::Full && w > 0.1f) {
                 float sx = (x / w * 0.5f + 0.5f) * W, sy = (0.5f - y / w * 0.5f) * H, c = 9 * s;
-                hud.rect(sx - c, sy - s, c * 0.7f, 2 * s, green), hud.rect(sx + c * 0.3f, sy - s, c * 0.7f, 2 * s, green);
-                hud.rect(sx - s, sy - c, 2 * s, c * 0.7f, green), hud.rect(sx - s, sy + c * 0.3f, 2 * s, c * 0.7f, green);
+                hud.rect(sx - c, sy - s, c * 0.7f, 2 * s, instrument), hud.rect(sx + c * 0.3f, sy - s, c * 0.7f, 2 * s, instrument);
+                hud.rect(sx - s, sy - c, 2 * s, c * 0.7f, instrument), hud.rect(sx - s, sy + c * 0.3f, 2 * s, c * 0.7f, instrument);
+            }
+            if (laserAiming && hudDisplay == HudDisplay::Full) {
+                const char* text = laserPoint ? "LASER POINT ACQUIRED" : "LASER NO SURFACE";
+                hud.text(16 * s, H - 125 * s, text, laserPoint ? amber : instrument, s);
+                if (laserPoint) {
+                    const Vec3& p = *laserPoint;
+                    auto component = [&](int c) { return p.x * vp.m[0][c] + p.y * vp.m[1][c] + p.z * vp.m[2][c] + vp.m[3][c]; };
+                    const float lx = component(0), ly = component(1), lw = component(3);
+                    if (lw > 0.1f)
+                        hud.frame((lx / lw * 0.5f + 0.5f) * W - 6 * s, (0.5f - ly / lw * 0.5f) * H - 6 * s,
+                                  12 * s, 12 * s, red, s);
+                }
             }
             Vec3 tq;
-            if (userTarget >= 0 && scene.objectPosition(userTarget, tq)) {  // target bracket
+            if (hudDisplay == HudDisplay::Full && userTarget >= 0 && scene.objectPosition(userTarget, tq)) {  // target bracket
                 tq.y += 3.f;
                 float tx = tq.x * vp.m[0][0] + tq.y * vp.m[1][0] + tq.z * vp.m[2][0] + vp.m[3][0];
                 float ty = tq.x * vp.m[0][1] + tq.y * vp.m[1][1] + tq.z * vp.m[2][1] + vp.m[3][1];
@@ -1127,8 +1300,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 hud.rect(dx + 4.2f * u, dy + 6.6f * u, 1.3f * u, 5 * u, col('l'));
             }
             float hp = combat.health(player.object());
-            hud.text(px, py, "ARMOUR", green, s);
-            hud.frame(px + 80 * s, py + 2 * s, 200 * s, 14 * s, green, s);
+            hud.text(px, py, "ARMOUR", instrument, s);
+            hud.frame(px + 80 * s, py + 2 * s, 200 * s, 14 * s, instrument, s);
             hud.rect(px + 82 * s, py + 4 * s, 196 * s * hp, 10 * s, hp > 0.5f ? green : hp > 0.25f ? amber : red);
             std::string wl = combat.status();
             size_t cut = wl.find("  ");
@@ -1137,16 +1310,18 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             static const char* posture[] = {"PRONE", "STAND", "KNEEL", "SMS"};
             snprintf(buf, sizeof buf, "%3.0f km/h  %-5s  %s", std::fabs(player.speed()) * 3.6f, posture[player.postureCode() & 3],
                      external ? "EXT" : "INT");
-            hud.text(px, py + 48 * s, buf, green, s);
+            hud.text(px, py + 48 * s, buf, instrument, s);
+            if (const std::string grenade = combat.grenadeStatus(); !setup.net && !grenade.empty())
+                hud.text(px + 235 * s, py + 48 * s, grenade, amber, s);
             // radar (FUN_101117f0 / FUN_10111c50): the contacts the user's team has detected within the radar's
-            // 300 m (+0x730); static when jammed, nothing once the radar is knocked out
+            // selected radar radius (+0x730); static when jammed, nothing once the radar is knocked out
             float R = 70 * s, rx = W - R - 16 * s, ry = R + 16 * s;
-            const float range = 300.f;
+            const float range = float(radarRange);
             bool sensors = combat.sensorsOk(player.object()), jam = combat.radarJammed(player.object());
             hud.rect(rx - R, ry - R, 2 * R, 2 * R, dim);
             bool blink = combat.sensorsDamaged(player.object()) && std::fmod(missionClock, 1.f) < 0.5f;
-            hud.frame(rx - R, ry - R, 2 * R, 2 * R, blink ? red : green, s);
-            hud.rect(rx - 2 * s, ry - 2 * s, 4 * s, 4 * s, green);
+            hud.frame(rx - R, ry - R, 2 * R, 2 * R, blink ? red : instrument, s);
+            hud.rect(rx - 2 * s, ry - 2 * s, 4 * s, 4 * s, instrument);
             int ptm = scene.mission().objects[size_t(player.object())].team;
             float yw = player.yaw(), cy = std::cos(yw), sy2 = std::sin(yw);
             if (!sensors) hud.text(rx - R + 8 * s, ry - 8 * s, "RADAR DOWN", red, s);
@@ -1158,8 +1333,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             // sensor mode, ECM and how visible the user is (+0x76c: the user's signal)
             snprintf(buf, sizeof buf, "%s%s", combat.activeSensors(player.object()) ? "ACTIVE" : "PASSIVE",
                      combat.ecmOn(player.object()) ? "  ECM" : "");
-            hud.text(rx - R + 4 * s, ry - R + 4 * s, buf, combat.ecmOn(player.object()) ? amber : green, 0.7f * s);
-            hud.frame(rx + R - 44 * s, ry - R + 5 * s, 40 * s, 8 * s, green, s);
+            hud.text(rx - R + 4 * s, ry - R + 4 * s, buf, combat.ecmOn(player.object()) ? amber : instrument, 0.7f * s);
+            if (!setup.net) hud.text(rx - R + 4 * s, ry + R - 16 * s, std::to_string(radarRange * 2) + " m", instrument, 0.7f * s);
+            hud.frame(rx + R - 44 * s, ry - R + 5 * s, 40 * s, 8 * s, instrument, s);
             hud.rect(rx + R - 43 * s, ry - R + 6 * s, 38 * s * std::min(1.f, float(combat.signal(player.object()))), 6 * s, amber);
             int hostiles = 0;
             ai.forEach([&](int o, int team, const Vec3& p, bool alive) {
@@ -1219,7 +1395,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             int shown = 0;
             for (auto& o : scripts.objectives)
                 if (o.status && !o.text.empty()) shown++;
-            if (shown && !cine) {
+            if (shown && !cine && !goalsOpen && hudDisplay != HudDisplay::Hidden) {
                 hud.rect(ox - 6 * s2, oy - 6 * s2, 440 * s2, float(12 + 20 * shown) * s2, dim);
                 for (auto& o : scripts.objectives) {
                     if (!o.status || o.text.empty()) continue;
@@ -1272,6 +1448,44 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             if (tl == "none" || tl == "temp title") t.clear();  // placeholder titles in some mission files
             if (!t.empty()) hud.text(W * 0.5f - hud.textWidth(t, 1.5f * s) * 0.5f, 40 * s, t, amber, 1.5f * s);
         }
+        if (!cine && goalsOpen) {
+            const float scale = std::min(W / 640.f, H / 480.f);
+            const float w = W * 0.78f, h = H * 0.74f, x = (W - w) * 0.5f, y = (H - h) * 0.5f;
+            const float margin = 17 * scale, font = 0.95f * scale, line = hud.lineHeight(font) + 3 * scale;
+            hud.rect(x, y, w, h, 0x111e27f5u);
+            hud.frame(x, y, w, h, 0x628d9affu, scale);
+            hud.text(x + margin, y + margin, "MISSION OBJECTIVES", 0xd7edf2ffu, 1.2f * scale);
+            std::vector<std::pair<std::string, uint32_t>> lines;
+            for (const auto& objective : scripts.objectives) {
+                if (!objective.status || objective.text.empty()) continue;
+                const char* prefix = objective.status == 2 ? "[COMPLETE] " : objective.status == 1 ? "[ACTIVE] " : "[FAILED] ";
+                const uint32_t color = objective.status == 2 ? green : objective.status == 1 ? amber : red;
+                for (const auto& segment : hud.wrapText(prefix + objective.text, w - 2 * margin, font))
+                    lines.emplace_back(segment, color);
+                lines.emplace_back(std::string{}, color);
+            }
+            if (lines.empty()) lines.emplace_back("No objectives have been assigned.", 0xc9dce2ffu);
+            const int visible = std::max(1, int((h - 78 * scale) / line));
+            const int last = std::max(0, int(lines.size()) - visible);
+            goalsScroll = std::clamp(goalsScroll, 0, last);
+            for (int i = goalsScroll; i < std::min(int(lines.size()), goalsScroll + visible); ++i) {
+                const auto& entry = lines[size_t(i)];
+                hud.text(x + margin, y + 46 * scale + float(i - goalsScroll) * line, entry.first, entry.second, font);
+            }
+            if (last > 0) hud.text(x + margin, y + h - 24 * scale, "UP / DOWN  SCROLL", 0xc9dce2ffu, 0.75f * scale);
+        }
+        if (!cine && orders != Orders::Closed) {
+            const float scale = std::min(W / 640.f, H / 480.f), x = 20 * scale, y = H * 0.32f;
+            const auto items = orderItems(orders);
+            const float height = (45 + 20 * items.size()) * scale;
+            hud.rect(x, y, 244 * scale, height, 0x111e27f5u);
+            hud.frame(x, y, 244 * scale, height, 0x628d9affu, scale);
+            static const char* const headings[] = {"", "SQUAD RADIO", "SQUAD ORDERS", "ATTACK", "DEFEND", "CHECKPOINT",
+                                                   "COMBAT SETTINGS", "ENGAGEMENT", "TACTICS", "FORMATION SPACING"};
+            hud.text(x + 12 * scale, y + 9 * scale, headings[int(orders)], 0xd7edf2ffu, 1.05f * scale);
+            for (size_t i = 0; i < items.size(); ++i)
+                hud.text(x + 12 * scale, y + (36 + 20 * i) * scale, std::to_string(i + 1) + "  " + items[i], amber, 0.85f * scale);
+        }
         if (paused) {
             hud.rect(0, 0, float(W), float(H), 0x00000098u);
             const char* t = "PAUSED";
@@ -1321,6 +1535,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         return choices[std::uniform_int_distribution<size_t>(0, choices.size() - 1)(g)];
     };
     auto netObjFor = [&](int netId) -> int {
+        if (netId < 0) return -1;
         if (net && netId == net->myId()) return player.object();
         for (auto& r : remotes)
             if (r->id == netId) return r->obj;
@@ -1532,6 +1747,10 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 else if (act == "jets") pin.jumpJets = true;
                 else if (act == "skates") pin.toggleSkates = true;
                 else if (act == "view") external = !external;
+                else if (act == "map") mapOpen = !mapOpen, tacticalMap.centerOn(player.position());
+                else if (act == "goals") goalsOpen = !goalsOpen;
+                else if (act == "orders") orders = orders == Orders::Closed ? Orders::Recipient : Orders::Closed;
+                else if (act == "radar-zoom") cycleRadar();
                 else if (act == "flinch") player.hitReaction(3);
                 else if (act.rfind("order", 0) == 0) pickTarget(), issueOrder(atoi(act.c_str() + 5));
             }
@@ -1688,26 +1907,125 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         cam.pitch = std::asin(d.y);
     };
     if (freecam && chase) enterFreecam(), chase = false;
+    auto setMapOpen = [&](bool on) {
+        mapOpen = on;
+        mapSettings = false;
+        mapPlacement = TacticalMap::Placement::None;
+        edge = PlayerInput{};
+        SDL_SetWindowRelativeMouseMode(win, !on);
+        if (!on) return;
+        goalsOpen = false, orders = Orders::Closed;
+        tacticalMap.centerOn(player.position());
+        SDL_GetMouseState(&mapMouseX, &mapMouseY);
+        const float density = SDL_GetWindowPixelDensity(win);
+        mapMouseX *= density;
+        mapMouseY *= density;
+    };
     auto setPaused = [&](bool on) {
         paused = on;
+        if (on) {
+            mapOpen = goalsOpen = false, orders = Orders::Closed;
+            mapPlacement = TacticalMap::Placement::None;
+        }
         edge = PlayerInput{};
         SDL_SetWindowRelativeMouseMode(win, !on);
         pauseHover = -1, pauseMouseX = -1;
         if (audio && !net) audio->pauseEffects(on);
     };
+    auto mapClick = [&](float x, float y, bool remove) {
+        using Placement = TacticalMap::Placement;
+        const int w = r.width() > 0 ? r.width() : width, h = r.height() > 0 ? r.height() : height;
+        if (const auto button = tacticalMap.buttonAt(x, y, w, h)) {
+            if (remove) return;
+            if (*button == TacticalMap::Recipient) {
+                mapRecipient = (mapRecipient + 1) % (mates.empty() ? 1 : int(mates.size()) + 3);
+            } else if (mapSettings) {
+                if (*button == TacticalMap::Regroup) {
+                    mapSettings = false;
+                } else if (*button <= TacticalMap::Hold && squadAvailable(mapGroup(), mapMember())) {
+                    const auto setting = ai.squadSettings(player.object(), mapGroup(), mapMember());
+                    const int team = mapRecipient >= 3 ? (mapRecipient - 3) % 2 : mapGroup();
+                    const int leader = player.object();
+                    if (*button == TacticalMap::Move)
+                        ai.squadEngagement(leader, AiSystem::Engagement((setting.engagement + 1) % 3), mapGroup(), mapMember());
+                    if (*button == TacticalMap::Attack)
+                        ai.squadTactic(leader, AiSystem::SquadTactic((setting.tactic + 1) % 4), mapGroup(), mapMember());
+                    if (*button == TacticalMap::Defend)
+                        ai.squadFormation(leader, (setting.formation + 1) % int(std::size(formationNames)), team);
+                    if (*button == TacticalMap::Hold)
+                        ai.squadSeparation(leader, float(32 << ((setting.spacing + 1) % 3)), team);
+                }
+            } else if (*button == TacticalMap::Close) setMapOpen(false);
+            else if (*button == TacticalMap::Center) tacticalMap.centerOn(player.position());
+            else if (*button == TacticalMap::Settings) {
+                mapSettings = true;
+                mapPlacement = Placement::None;
+            }
+            else if (*button == TacticalMap::Move) mapPlacement = mapPlacement == Placement::Move ? Placement::None : Placement::Move;
+            else if (*button == TacticalMap::SetNav) mapPlacement = mapPlacement == Placement::Nav ? Placement::None : Placement::Nav;
+            else if (*button == TacticalMap::Scout) mapPlacement = mapPlacement == Placement::Scout ? Placement::None : Placement::Scout;
+            else if (*button == TacticalMap::Defend && !targetable(userTarget, true))
+                mapPlacement = mapPlacement == Placement::Defend ? Placement::None : Placement::Defend;
+            else if (*button >= TacticalMap::Attack && *button <= TacticalMap::GoToNav) {
+                if (*button == TacticalMap::Attack && !targetable(userTarget, false)) {
+                    banner = "SELECT A HOSTILE CONTACT", bannerUntil = scripts.time() + 1.5f;
+                } else {
+                    mapOrder(int(*button) - TacticalMap::Attack);
+                }
+                mapPlacement = Placement::None;
+            }
+            return;
+        }
+        const auto point = tacticalMap.pointAt(x, y, w, h);
+        if (!point) return;
+        if (!remove && mapPlacement != Placement::None) {
+            if (!scene.hasTerrain() || (point->x >= 0 && point->x < 4096 && point->z >= 0 && point->z < 4096)) {
+                const float altitude = scene.hasTerrain() ? scene.groundHeight(point->x, point->z) : point->y;
+                const Vec3 dest(point->x, altitude, point->z);
+                if (mapPlacement == Placement::Move) mapOrder(5, &dest);
+                else if (mapPlacement == Placement::Scout) mapOrder(6, &dest);
+                else if (mapPlacement == Placement::Defend) mapOrder(1, &dest);
+                else if (!scripts.addNavPoint(dest.x, dest.y, dest.z)) {
+                    banner = "NO FREE NAV SLOTS", bannerUntil = scripts.time() + 1.5f;
+                }
+                mapPlacement = Placement::None;
+            }
+            return;
+        }
+        float closest = tacticalMap.pickRadius(w, h);
+        int nav = -1, target = -1;
+        for (const auto& mark : mapMarkers()) {
+            if (mark.checkpoint < 0 && mark.target < 0) continue;
+            if (remove && (mark.checkpoint < 0 || !scripts.checkpoints[mark.checkpoint].userPlaced)) continue;
+            const float distance = std::hypot(mark.position.x - point->x, mark.position.z - point->z);
+            if (distance >= closest) continue;
+            closest = distance, nav = mark.checkpoint, target = mark.target;
+        }
+        if (remove) {
+            scripts.removeNavPoint(nav);
+            return;
+        }
+        if (nav >= 0) scripts.selectCheckpoint(nav);
+        if (target >= 0) userTarget = target, targetIdx = -1;
+    };
     for (;;) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            app.joysticks.event(ev);
             if (ev.type == SDL_EVENT_QUIT) {
                 app.quit = true;
                 return finish(MissionResult::Quit);
             }
+            const bool joystick = ev.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN || ev.type == SDL_EVENT_JOYSTICK_HAT_MOTION ||
+                                  ev.type == SDL_EVENT_JOYSTICK_AXIS_MOTION;
+            auto cmd = [&](Cmd c) { return keys.pressed(c, ev, &app.joysticks); };
             if (paused) {
-                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
-                    (ev.key.key == SDLK_ESCAPE || keys.pressed(Cmd::Abort, ev))) setPaused(false);
-                else if (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN)) {
-                    if (pauseHover < 0) pauseHover = ev.key.key == SDLK_UP ? 2 : 0;
-                    else pauseHover = (pauseHover + (ev.key.key == SDLK_UP ? 2 : 1)) % 3;
+                const bool up = (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_UP) || (joystick && cmd(Cmd::CameraUp));
+                const bool down = (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_DOWN) || (joystick && cmd(Cmd::CameraDown));
+                if (cmd(Cmd::Abort) || (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.key == SDLK_ESCAPE)) setPaused(false);
+                else if (up || down) {
+                    if (pauseHover < 0) pauseHover = up ? 2 : 0;
+                    else pauseHover = (pauseHover + (up ? 2 : 1)) % 3;
                 } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                     pauseMouseX = ev.motion.x * SDL_GetWindowPixelDensity(win), pauseMouseY = ev.motion.y * SDL_GetWindowPixelDensity(win);
                     pauseHover = -1;
@@ -1717,7 +2035,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                         if (pauseMouseX >= x && pauseMouseX < x + w && pauseMouseY >= y && pauseMouseY < y + h) pauseHover = i;
                     }
                 } else if ((ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT && pauseHover >= 0) ||
-                           (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) && pauseHover >= 0)) {
+                           (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) && pauseHover >= 0) ||
+                           (joystick && cmd(Cmd::Jump) && pauseHover >= 0)) {
                     if (pauseHover == 0) setPaused(false);
                     else if (pauseHover == 1) {
                         SDL_SetWindowRelativeMouseMode(win, false);
@@ -1733,9 +2052,49 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             // port adds only keys the original left unbound: Space (jump, or skip a camera flight), 1-8 (select a
             // weapon), M (music), V (Sniper Systems zoom) and the mouse wheel (zoom); a binding on them wins.
             auto extra = [&](SDL_Scancode sc) { return ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == sc && !keys.usesKey(sc); };
-            auto cmd = [&](Cmd c) { return keys.pressed(c, ev); };
+            if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST && !net) {
+                setPaused(true);
+                continue;
+            }
+            if (mapOpen) {
+                if (cmd(Cmd::TacticalMap) || cmd(Cmd::Abort)) setMapOpen(false);
+                else if (cmd(Cmd::SelectNavPoint)) scripts.stepCheckpoint(1);
+                else if (cmd(Cmd::ZoomIn)) tacticalMap.zoom(1);
+                else if (cmd(Cmd::ZoomOut)) tacticalMap.zoom(-1);
+                else if (ev.type == SDL_EVENT_MOUSE_WHEEL) tacticalMap.zoom(ev.wheel.y);
+                else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                    const float density = SDL_GetWindowPixelDensity(win);
+                    mapMouseX = ev.motion.x * density;
+                    mapMouseY = ev.motion.y * density;
+                } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT)) {
+                    const float density = SDL_GetWindowPixelDensity(win);
+                    mapClick(ev.button.x * density, ev.button.y * density, ev.button.button == SDL_BUTTON_RIGHT);
+                }
+                continue;
+            }
+            if (goalsOpen) {
+                if (cmd(Cmd::Goals) || cmd(Cmd::Abort)) goalsOpen = false;
+                else if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_UP) --goalsScroll;
+                else if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_DOWN) ++goalsScroll;
+                else if (ev.type == SDL_EVENT_MOUSE_WHEEL) goalsScroll -= int(ev.wheel.y);
+                continue;
+            }
+            if (orders != Orders::Closed) {
+                if (cmd(Cmd::CommandGroup) || cmd(Cmd::Abort)) {
+                    orders = Orders::Closed;
+                    continue;
+                }
+                if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode >= SDL_SCANCODE_1 && ev.key.scancode <= SDL_SCANCODE_8) {
+                    chooseOrder(ev.key.scancode - SDL_SCANCODE_1);
+                    continue;
+                }
+            }
+            const bool missionTools = !net && player.active() && combat.alive(player.object()) && world.control &&
+                                      !scripts.cinematic.active && !scripts.cinematicMode;
             if (cmd(Cmd::Abort)) setPaused(true);
-            else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST && !net) setPaused(true);
+            else if (missionTools && scripts.tacticalAccess && cmd(Cmd::TacticalMap)) setMapOpen(true);
+            else if (missionTools && cmd(Cmd::Goals)) goalsOpen = true, orders = Orders::Closed, goalsScroll = 0, edge = PlayerInput{};
+            else if (missionTools && cmd(Cmd::CommandGroup)) orders = Orders::Recipient;
             else if (freecam && ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F1 && player.active()) {
                 chase = !chase;
                 if (!chase) enterFreecam();
@@ -1746,21 +2105,34 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (chase) {
                     // Target ReticleX / Y on the mouse axes (type 3, FUN_10136b40): -mickeys x 0.005 x the binding's
                     // sensitivity a poll, added to the reticle and held to -1 .. 1 (FUN_10117fb0); Invert Mouse Y flips Y
-                    reticleX = std::clamp(reticleX + ev.motion.xrel * 0.005f * keys.axisScale(Cmd::ReticleX, 0), -1.f, 1.f);
-                    float inv = app.settings.invertMouse ? -1.f : 1.f;
-                    reticleY = std::clamp(reticleY - ev.motion.yrel * 0.005f * keys.axisScale(Cmd::ReticleY, 1) * inv, -1.f, 1.f);
+                    if (!keys.joystickPosition(Cmd::ReticleX, app.joysticks))
+                        reticleX = std::clamp(reticleX + ev.motion.xrel * 0.005f * keys.axisScale(Cmd::ReticleX, 0), -1.f, 1.f);
+                    if (!keys.joystickPosition(Cmd::ReticleY, app.joysticks)) {
+                        const float inv = app.settings.invertMouse ? -1.f : 1.f;
+                        reticleY = std::clamp(reticleY - ev.motion.yrel * 0.005f * keys.axisScale(Cmd::ReticleY, 1) * inv, -1.f, 1.f);
+                    }
                 } else {
                     const float sens = 0.003f;
                     cam.yaw += ev.motion.xrel * sens;
                     cam.pitch = std::max(-1.5f, std::min(1.5f, cam.pitch - ev.motion.yrel * sens));
                 }
-            } else if ((ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                if (extra(SDL_SCANCODE_SPACE) && (scripts.cinematic.active || scripts.cinematicMode)) scripts.skipCinematic();
-                else if (cmd(Cmd::Jump) && scripts.cinematic.active) scripts.skipCinematic();
-                else if (cmd(Cmd::Jump) || extra(SDL_SCANCODE_SPACE)) edge.jump = chase;
+            } else if ((ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) || ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || joystick) {
+                if (cmd(Cmd::Jump) || extra(SDL_SCANCODE_SPACE)) {
+                    if (scripts.cinematic.active || scripts.cinematicMode) scripts.skipCinematic();
+                    else edge.jump = chase;
+                }
                 for (int i = 0; i < 8; i++)
                     if (extra(SDL_Scancode(SDL_SCANCODE_1 + i))) combat.selectWeapon(i);
                 if (cmd(Cmd::WeaponCycle)) combat.nextWeapon();
+                if (missionTools && chase && !player.airborne() && !player.skating() && !player.knockedDown()) {
+                    if (cmd(Cmd::ChangeWeapon) && combat.changeHandWeapon() && getenv("HG2_DEBUG"))
+                        SDL_Log("hand weapon: %s", combat.status().c_str());
+                    if (cmd(Cmd::PickUpWeapon) && combat.pickUpOrDropWeapon(player.position()) && getenv("HG2_DEBUG"))
+                        SDL_Log("pickup/drop: %s (%zu weapons on the ground)", combat.status().c_str(), combat.droppedWeapons());
+                    if (cmd(Cmd::ChangeGrenade)) combat.cycleGrenade();
+                    if (cmd(Cmd::ThrowGrenade)) grenadeRequested = true;
+                }
+                if (missionTools && chase && cmd(Cmd::FireArtilleryStrike)) setLaserNav = true;
                 if (cmd(Cmd::Crouch)) edge.down = true;
                 if (cmd(Cmd::StandUp)) edge.up = true;
                 if (cmd(Cmd::JumpJets)) edge.jumpJets = chase;
@@ -1787,6 +2159,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (cmd(Cmd::SquadFireAtWill)) issueOrder(4);
                 if (cmd(Cmd::SquadGotoCheckpoint)) issueOrder(5);
                 if (cmd(Cmd::EcmEnable) && chase) combat.toggleEcm(player.object());
+                if (!net && chase && cmd(Cmd::RadarZoom)) cycleRadar();
+                if (missionTools && cmd(Cmd::HudDisplay)) hudDisplay = HudDisplay((int(hudDisplay) + 1) % 3);
+                if (missionTools && cmd(Cmd::HudColor)) hudColor = (hudColor + 1) % int(sizeof hudPalette / sizeof hudPalette[0]);
                 if (cmd(Cmd::ActiveRadarConfig) && chase) combat.setActiveSensors(player.object(), !combat.activeSensors(player.object()));
                 // targeting (FUN_10114210)
                 if (cmd(Cmd::TargetAtReticle)) pickTarget();
@@ -1825,15 +2200,26 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             continue;
         }
         scripts.update(dt);
+        if (mapOpen && !scripts.tacticalAccess) setMapOpen(false);
+        if (scripts.cinematic.active || scripts.cinematicMode || !world.control || !combat.alive(player.object())) {
+            if (mapOpen) setMapOpen(false);
+            goalsOpen = false, orders = Orders::Closed;
+        }
         scene.setTime(scripts.time());
         const bool* k = paused ? nullptr : SDL_GetKeyboardState(nullptr);
+        if (mapOpen && k) {
+            const float step = dt * 0.6f;
+            tacticalMap.pan(step * (int(k[SDL_SCANCODE_RIGHT]) - int(k[SDL_SCANCODE_LEFT])),
+                            step * (int(k[SDL_SCANCODE_DOWN]) - int(k[SDL_SCANCODE_UP])));
+        }
         PlayerInput pin;
         const SDL_MouseButtonFlags mbuttons = SDL_GetMouseState(nullptr, nullptr);
-        auto held = [&](Cmd c) { return !paused && keys.held(c, k, mbuttons); };
-        if (chase && !paused) {
-            pin.throttle = (held(Cmd::Forward) ? 1.f : 0.f) - (held(Cmd::Backward) ? 1.f : 0.f);
-            pin.turn = (held(Cmd::SteerRight) ? 1.f : 0.f) - (held(Cmd::SteerLeft) ? 1.f : 0.f);
-            pin.strafe = (held(Cmd::SideStepRight) ? 1.f : 0.f) - (held(Cmd::SideStepLeft) ? 1.f : 0.f);
+        auto held = [&](Cmd c) { return !paused && !mapOpen && !goalsOpen && keys.held(c, k, mbuttons, &app.joysticks); };
+        if (chase && !paused && !mapOpen && !goalsOpen) {
+            auto strength = [&](Cmd c) { return keys.strength(c, k, mbuttons, &app.joysticks); };
+            pin.throttle = strength(Cmd::Forward) - strength(Cmd::Backward);
+            pin.turn = strength(Cmd::SteerRight) - strength(Cmd::SteerLeft);
+            pin.strafe = strength(Cmd::SideStepRight) - strength(Cmd::SideStepLeft);
             pin.run = true;
             // Increase / Decrease Throttle (held): +-0.05 a poll, up to 1, down to 0.05 (FUN_10063a10). In space they
             // leave the setting alone and command the thrusters instead (+0x1040 = +-1), and the setting is added
@@ -1856,7 +2242,20 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             else if (pin.throttle >= 0 && pin.throttle < throttleSet) pin.throttle = throttleSet;
             pin.down = edge.down, pin.up = edge.up, pin.jump = edge.jump, pin.jumpJets = edge.jumpJets;
             pin.toggleSkates = edge.toggleSkates;
-            if (held(Cmd::CenterTorso)) reticleX = reticleY = 0.f;  // FUN_10117fb0: Center Torso centres the reticle
+            if (held(Cmd::CenterTorso)) {
+                reticleX = reticleY = 0.f;
+            } else {
+                // FUN_10117fb0 moves the reticle toward the joystick's absolute position with a cubic response.
+                auto aimAxis = [&](Cmd c, float& reticle, float sign) {
+                    if (const auto axis = keys.joystickPosition(c, app.joysticks)) {
+                        const float gap = sign * axis->value - reticle;
+                        const float change = axis->sensitivity * gap * gap * gap * Combat::kFrameHz * dt;
+                        reticle += std::clamp(change, std::min(0.f, gap), std::max(0.f, gap));
+                    }
+                };
+                aimAxis(Cmd::ReticleX, reticleX, 1.f);
+                aimAxis(Cmd::ReticleY, reticleY, app.settings.invertMouse ? 1.f : -1.f);
+            }
             // Camera Left / Right / Up / Down and Zoom In / Out, FUN_1007c840 once a frame: 2.5 deg and 0.25 radius a
             // poll, one poll a frame at the original's frame rate (Combat::kFrameHz); the pitch holds to -30 .. 80 deg, the zoom to 2 .. 8, the orbit
             // is free (no drift back)
@@ -1908,8 +2307,34 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             updateAmbient();  // EAR moves its events every frame (FUN_1012e708)
         }
         validateTarget();
+        laserAiming = !net && chase && !dead && world.control && !scripts.cinematic.active && !scripts.cinematicMode &&
+                      combat.sensorsOkRaw(player.object()) && held(Cmd::LaserTargeting);
+        if (laserAiming) {
+            Vec3 eye, dir;
+            reticleRay(eye, dir);
+            const Vec3 far = eye + dir * 800.f;
+            float objectFraction;
+            scene.raycast(eye, far, player.object(), objectFraction);
+            const float hit = std::min(scene.terrainRay(eye, far), objectFraction);
+            if (hit <= 1.f) laserPoint = eye + (far - eye) * hit;
+        }
+        if (setLaserNav && !dead && world.control && laserPoint && scripts.tacticalAccess) {
+            const Vec3& p = *laserPoint;
+            if (scripts.addNavPoint(p.x, p.y, p.z)) {
+                banner = "LASER NAV POINT SET", bannerUntil = scripts.time() + 2.f;
+                if (getenv("HG2_DEBUG")) SDL_Log("laser nav point %d at %.1f %.1f %.1f", scripts.selectedCheckpoint, p.x, p.y, p.z);
+            }
+            laserPoint.reset();
+        }
+        setLaserNav = false;
         bool fired = false;
         Vec3 fmz, faim;
+        if (grenadeRequested && chase && !dead && world.control && !mapOpen && !goalsOpen) {
+            reticleRay(fmz, faim);
+            if (combat.throwGrenade(fmz, fmz + faim * 100.f) && getenv("HG2_DEBUG"))
+                SDL_Log("grenade thrown: %s", combat.grenadeStatus().c_str());
+        }
+        grenadeRequested = false;
         if (chase && !dead && world.control && held(Cmd::WeaponFire)) {
             aimPoint(fmz, faim);
             combat.setAimTarget(player.object(), userTarget);
@@ -1925,7 +2350,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (length(d) < 150.f) {
                     if (!combat.muzzle(player.object(), fmz)) fmz = player.position() + Vec3(0, 5.f, 0);
                     faim = tp + Vec3(0, 3.5f, 0);
-                    fired = combat.fire(fmz, faim) || fired;
+                    fired = combat.fire(fmz, faim);
                 }
                 break;
             }
@@ -1967,7 +2392,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 return finish(world.endCode == 1 ? MissionResult::Success : world.endCode == 2 ? MissionResult::Alternate : MissionResult::Failure);
             }
         }
-        if (!chase && k) {
+        if (!chase && k && !mapOpen && !goalsOpen) {
             const float speed = (k[SDL_SCANCODE_LSHIFT] ? 200.f : 40.f) * dt;
             Vec3 f = cam.forward(), right = normalize(cross(Vec3(0, 1, 0), f));
             if (k[SDL_SCANCODE_W]) cam.pos += f * speed;
@@ -1980,12 +2405,16 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         FrameParams fp = frameParams();
         missionClock += dt;
         buildHud(fp);
-        particles.setWater(scene.mission().hasWater, scene.waterLevel());
+        if (!mapOpen) {
+            particles.setWater(scene.mission().hasWater, scene.waterLevel());
             particles.submit(fp.view, fp.proj);
+        }
         if (r.beginFrame(fp)) {
-            scene.render(frameParams());
-            combat.draw();
-            r.drawDynamic();
+            if (!mapOpen) {
+                scene.render(fp);
+                combat.draw();
+                r.drawDynamic();
+            }
             r.endFrame();
         }
     }

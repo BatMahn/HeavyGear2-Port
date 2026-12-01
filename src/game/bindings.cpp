@@ -1,8 +1,12 @@
 #include "bindings.h"
 
+#include <algorithm>
+#include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 
 namespace hg2 {
 namespace {
@@ -54,6 +58,8 @@ const KeyName kKeys[] = {
     {"F1", SDL_SCANCODE_F1}, {"F2", SDL_SCANCODE_F2}, {"F3", SDL_SCANCODE_F3}, {"F4", SDL_SCANCODE_F4},
     {"F5", SDL_SCANCODE_F5}, {"F6", SDL_SCANCODE_F6}, {"F7", SDL_SCANCODE_F7}, {"F8", SDL_SCANCODE_F8},
     {"F9", SDL_SCANCODE_F9}, {"F10", SDL_SCANCODE_F10}, {"F11", SDL_SCANCODE_F11}, {"F12", SDL_SCANCODE_F12},
+    {"CapsLock", SDL_SCANCODE_CAPSLOCK}, {"NumLock", SDL_SCANCODE_NUMLOCKCLEAR}, {"ScrollLock", SDL_SCANCODE_SCROLLLOCK},
+    {"PgUp", SDL_SCANCODE_PAGEUP}, {"PgDn", SDL_SCANCODE_PAGEDOWN},
 };
 
 bool iequals(const std::string& a, const char* b) {
@@ -99,7 +105,168 @@ bool modHeld(int link, SDL_Keymod mod) {
     return link == 1 ? (mod & SDL_KMOD_CTRL) != 0 : link == 2 ? (mod & SDL_KMOD_ALT) != 0 : link == 3 ? (mod & SDL_KMOD_SHIFT) != 0 : true;
 }
 
+struct HatDirection { const char* name; int mask; };
+constexpr HatDirection kHatDirections[] = {{"Up", SDL_HAT_UP}, {"Right", SDL_HAT_RIGHT}, {"Down", SDL_HAT_DOWN},
+    {"Left", SDL_HAT_LEFT}, {"Up Right", SDL_HAT_RIGHTUP}, {"Down Right", SDL_HAT_RIGHTDOWN},
+    {"Down Left", SDL_HAT_LEFTDOWN}, {"Up Left", SDL_HAT_LEFTUP}};
+
+float stickValue(int value) {
+    constexpr float deadZone = 0.12f;
+    const float axis = float(value) / (value < 0 ? 32768.f : 32767.f);
+    return std::copysign(std::max(0.f, (std::fabs(axis) - deadZone) / (1.f - deadZone)), axis);
+}
+
+float axisStrength(const Binding& binding, int value) {
+    const float axis = stickValue(value) * (binding.reverse ? -1.f : 1.f);
+    return binding.direction ? std::max(0.f, axis * binding.direction) : std::fabs(axis);
+}
+
+bool hatHeld(int value, int direction) { return direction && (value & direction) == direction; }
+
 }  // namespace
+
+Joysticks::~Joysticks() { shutdown(); }
+
+void Joysticks::init() {
+    if (!SDL_InitSubSystem(SDL_INIT_JOYSTICK)) {
+        SDL_Log("joystick: %s", SDL_GetError());
+        return;
+    }
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    for (int i = 0; ids && i < count; ++i) open(ids[i]);
+    SDL_free(ids);
+}
+
+void Joysticks::shutdown() {
+    for (auto& entry : devices_) SDL_CloseJoystick(entry.second.handle);
+    devices_.clear();
+    motion_ = {};
+}
+
+void Joysticks::open(SDL_JoystickID id) {
+    if (devices_.count(id)) return;
+    SDL_Joystick* handle = SDL_OpenJoystick(id);
+    if (!handle) return;
+    int slot = 0;
+    while (std::any_of(devices_.begin(), devices_.end(), [&](const auto& entry) { return entry.second.slot == slot; })) ++slot;
+    Device& device = devices_[id];
+    device.handle = handle;
+    device.slot = slot;
+    char guid[33];
+    SDL_GUIDToString(SDL_GetJoystickGUID(handle), guid, sizeof guid);
+    device.identity = guid;
+    if (const char* serial = SDL_GetJoystickSerial(handle); serial && *serial) {
+        constexpr char hex[] = "0123456789abcdef";
+        device.identity += ':';
+        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(serial); *p; ++p) {
+            device.identity += hex[*p >> 4];
+            device.identity += hex[*p & 15];
+        }
+    }
+    for (int i = 0, n = SDL_GetNumJoystickAxes(handle); i < n; ++i)
+        device.axes.push_back(SDL_GetJoystickAxis(handle, i));
+    for (int i = 0, n = SDL_GetNumJoystickHats(handle); i < n; ++i)
+        device.hats.push_back(SDL_GetJoystickHat(handle, i));
+    device.buttons = SDL_GetNumJoystickButtons(handle);
+    const char* name = SDL_GetJoystickName(handle);
+    SDL_Log("joystick: %s (%zu axes, %d buttons, %zu hats)", name ? name : "unnamed",
+            device.axes.size(), device.buttons, device.hats.size());
+}
+
+bool Joysticks::matches(const Device& device, const std::string& identity) {
+    if (identity.empty() || identity == device.identity) return true;
+    if (identity.rfind("slot:", 0) != 0) return false;
+    int slot = -1;
+    const auto read = std::from_chars(identity.data() + 5, identity.data() + identity.size(), slot);
+    return read.ec == std::errc{} && read.ptr == identity.data() + identity.size() && slot == device.slot;
+}
+
+void Joysticks::event(const SDL_Event& ev) {
+    motion_ = {};
+    if (ev.type == SDL_EVENT_JOYSTICK_ADDED) {
+        open(ev.jdevice.which);
+    } else if (ev.type == SDL_EVENT_JOYSTICK_REMOVED) {
+        auto it = devices_.find(ev.jdevice.which);
+        if (it == devices_.end()) return;
+        SDL_CloseJoystick(it->second.handle);
+        devices_.erase(it);
+    } else if (ev.type == SDL_EVENT_JOYSTICK_AXIS_MOTION) {
+        auto it = devices_.find(ev.jaxis.which);
+        if (it == devices_.end() || ev.jaxis.axis >= it->second.axes.size()) return;
+        Sint16& axis = it->second.axes[ev.jaxis.axis];
+        motion_ = {ev.jaxis.which, Binding::JoystickAxis, ev.jaxis.axis, axis, ev.jaxis.value};
+        axis = ev.jaxis.value;
+    } else if (ev.type == SDL_EVENT_JOYSTICK_HAT_MOTION) {
+        auto it = devices_.find(ev.jhat.which);
+        if (it == devices_.end() || ev.jhat.hat >= it->second.hats.size()) return;
+        Uint8& hat = it->second.hats[ev.jhat.hat];
+        motion_ = {ev.jhat.which, Binding::JoystickHat, ev.jhat.hat, hat, ev.jhat.value};
+        hat = ev.jhat.value;
+    }
+}
+
+bool Joysticks::capture(const SDL_Event& ev, bool wholeAxis, Binding& out) const {
+    const SDL_JoystickID id = ev.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN ? ev.jbutton.which : motion_.id;
+    const auto it = devices_.find(id);
+    if (it == devices_.end()) return false;
+    if (ev.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN) {
+        out.kind = Binding::JoystickButton;
+        out.code = ev.jbutton.button;
+    } else if (ev.type == SDL_EVENT_JOYSTICK_AXIS_MOTION) {
+        const float value = stickValue(motion_.value), oldValue = stickValue(motion_.oldValue);
+        if (std::fabs(value) < 0.55f || (std::fabs(oldValue) >= 0.55f && value * oldValue > 0)) return false;
+        out.kind = Binding::JoystickAxis;
+        out.code = motion_.index;
+        out.direction = wholeAxis ? 0 : value < 0 ? -1 : 1;
+    } else if (ev.type == SDL_EVENT_JOYSTICK_HAT_MOTION && motion_.value != SDL_HAT_CENTERED) {
+        out.kind = Binding::JoystickHat;
+        out.code = motion_.index;
+        out.direction = motion_.value;
+    } else {
+        return false;
+    }
+    out.device = it->second.identity;
+    return true;
+}
+
+float Joysticks::strength(const Binding& binding) const {
+    if (binding.code < 0) return 0;
+    const size_t index = size_t(binding.code);
+    float value = 0;
+    for (const auto& entry : devices_) {
+        const Device& device = entry.second;
+        if (!matches(device, binding.device)) continue;
+        if (binding.kind == Binding::JoystickButton && binding.code < device.buttons && SDL_GetJoystickButton(device.handle, binding.code)) return 1;
+        if (binding.kind == Binding::JoystickHat && index < device.hats.size() && hatHeld(device.hats[index], binding.direction)) return 1;
+        if (binding.kind == Binding::JoystickAxis && index < device.axes.size())
+            value = std::max(value, axisStrength(binding, device.axes[index]));
+    }
+    return value;
+}
+
+bool Joysticks::pressed(const Binding& binding, const SDL_Event& ev) const {
+    if (binding.kind < Binding::JoystickButton) return false;
+    const bool button = ev.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN;
+    const auto it = devices_.find(button ? ev.jbutton.which : motion_.id);
+    if (it == devices_.end() || !matches(it->second, binding.device)) return false;
+    if (button) return binding.kind == Binding::JoystickButton && binding.code == ev.jbutton.button;
+    if (binding.kind != motion_.kind || binding.code != motion_.index) return false;
+    if (binding.kind == Binding::JoystickHat)
+        return hatHeld(motion_.value, binding.direction) && !hatHeld(motion_.oldValue, binding.direction);
+    return axisStrength(binding, motion_.value) >= 0.65f && axisStrength(binding, motion_.oldValue) < 0.65f;
+}
+
+std::optional<float> Joysticks::position(const Binding& binding) const {
+    if (binding.kind != Binding::JoystickAxis || binding.code < 0) return {};
+    for (const auto& entry : devices_) {
+        const auto& device = entry.second;
+        if (!matches(device, binding.device)) continue;
+        if (size_t(binding.code) >= device.axes.size()) continue;
+        return stickValue(device.axes[size_t(binding.code)]) * (binding.reverse ? -1.f : 1.f);
+    }
+    return {};
+}
 
 const CmdInfo& Bindings::info(Cmd c) { return kCmds[size_t(c)]; }
 
@@ -122,9 +289,15 @@ void Bindings::clear(Cmd c) {
         if (list[i].cmd == c) list.erase(list.begin() + long(i));
 }
 
-std::string Bindings::controlName(Binding::Kind kind, int code) {
+std::string Bindings::controlName(Binding::Kind kind, int code, int direction) {
     if (kind == Binding::MouseButton) return "Mouse Button " + std::to_string(code);
     if (kind == Binding::MouseAxis) return code == 0 ? "Mouse X-Axis" : "Mouse Y-Axis";
+    if (kind == Binding::JoystickButton) return "Joystick Button " + std::to_string(code);
+    if (kind == Binding::JoystickAxis)
+        return "Joystick Axis " + std::to_string(code) + (direction < 0 ? " -" : direction > 0 ? " +" : "");
+    if (kind == Binding::JoystickHat)
+        for (const auto& d : kHatDirections)
+            if (direction == d.mask) return "Joystick Hat " + std::to_string(code) + " " + d.name;
     for (const KeyName& k : kKeys)
         if (k.sc == code) return k.name;
     SDL_Scancode sc = SDL_Scancode(code);
@@ -135,7 +308,8 @@ std::string Bindings::controlName(Binding::Kind kind, int code) {
     return n && *n ? n : "?";
 }
 
-bool Bindings::parseControl(const std::string& name, Binding::Kind& kind, int& code) {
+bool Bindings::parseControl(const std::string& name, Binding::Kind& kind, int& code, int* direction) {
+    if (direction) *direction = 0;
     if (name.rfind("Mouse Button ", 0) == 0) {
         if (name.size() != 14 || name.back() < '0' || name.back() > '4') return false;
         kind = Binding::MouseButton;
@@ -144,6 +318,32 @@ bool Bindings::parseControl(const std::string& name, Binding::Kind& kind, int& c
     }
     if (iequals(name, "Mouse X-Axis")) return kind = Binding::MouseAxis, code = 0, true;
     if (iequals(name, "Mouse Y-Axis")) return kind = Binding::MouseAxis, code = 1, true;
+    struct Prefix { const char* text; Binding::Kind kind; };
+    static constexpr Prefix joystick[] = {{"Joystick Button ", Binding::JoystickButton},
+        {"Joystick Axis ", Binding::JoystickAxis}, {"Joystick Hat ", Binding::JoystickHat}};
+    for (const auto& prefix : joystick) {
+        if (name.rfind(prefix.text, 0) != 0) continue;
+        const size_t start = strlen(prefix.text);
+        const size_t end = std::min(name.find(' ', start), name.size());
+        const auto parsed = std::from_chars(name.data() + start, name.data() + end, code);
+        if (parsed.ec != std::errc{} || parsed.ptr != name.data() + end || code < 0 || code > 255) return false;
+        const std::string suffix = end < name.size() ? name.substr(end + 1) : std::string{};
+        int sign = 0;
+        if (prefix.kind == Binding::JoystickAxis) {
+            if (suffix == "+") sign = 1;
+            else if (suffix == "-") sign = -1;
+            else if (!suffix.empty()) return false;
+        } else if (prefix.kind == Binding::JoystickHat) {
+            for (const auto& dir : kHatDirections)
+                if (iequals(suffix, dir.name)) sign = dir.mask;
+            if (!sign) return false;
+        } else if (!suffix.empty()) {
+            return false;
+        }
+        kind = prefix.kind;
+        if (direction) *direction = sign;
+        return true;
+    }
     kind = Binding::Key;
     for (const KeyName& k : kKeys)
         if (iequals(name, k.name)) return code = k.sc, true;
@@ -162,7 +362,7 @@ bool Bindings::parseControl(const std::string& name, Binding::Kind& kind, int& c
 const char* Bindings::linkName(int link) { return link == 1 ? "Ctrl" : link == 2 ? "Alt" : link == 3 ? "Shift" : ""; }
 
 std::string Bindings::describe(const Binding& b) const {
-    std::string s = controlName(b.kind, b.code);
+    std::string s = controlName(b.kind, b.code, b.direction);
     if (b.link) s = std::string(linkName(b.link)) + "+" + s;
     return s;
 }
@@ -179,8 +379,10 @@ std::vector<std::string> Bindings::serialize() const {
     for (const Binding& b : list) {
         char sens[32];
         snprintf(sens, sizeof sens, "%.3f", b.sens);
-        out.push_back(std::string(info(b.cmd).name) + "|" + controlName(b.kind, b.code) + "|" + linkName(b.link) + "|" + sens +
-                      (b.reverse ? "|reverse" : ""));
+        std::string row = std::string(info(b.cmd).name) + "|" + controlName(b.kind, b.code, b.direction) + "|" + linkName(b.link) + "|" + sens;
+        if (b.reverse || !b.device.empty()) row += b.reverse ? "|reverse" : "|";
+        if (!b.device.empty()) row += "|" + b.device;
+        out.push_back(std::move(row));
     }
     return out;
 }
@@ -198,12 +400,87 @@ bool Bindings::loadLine(const std::string& value) {
     Binding b;
     for (int i = 0; i < int(Cmd::Count); i++)
         if (iequals(f[0], kCmds[i].name)) b.cmd = Cmd(i);
-    if (b.cmd == Cmd::Count || !parseControl(f[1], b.kind, b.code)) return false;
+    if (b.cmd == Cmd::Count || !parseControl(f[1], b.kind, b.code, &b.direction)) return false;
     if (f.size() > 2) b.link = iequals(f[2], "Ctrl") ? 1 : iequals(f[2], "Alt") ? 2 : iequals(f[2], "Shift") ? 3 : 0;
-    if (f.size() > 3 && !f[3].empty()) b.sens = float(atof(f[3].c_str()));
+    if (f.size() > 3 && !f[3].empty()) {
+        const float value = float(atof(f[3].c_str()));
+        if (std::isfinite(value)) b.sens = std::clamp(value, 0.f, 1.f);
+    }
     if (f.size() > 4) b.reverse = iequals(f[4], "reverse");
+    if (f.size() > 5 && b.kind >= Binding::JoystickButton) b.device = f[5];
     list.push_back(b);
     return true;
+}
+
+bool Bindings::importProfile(const std::string& text) {
+    Bindings imported;
+    imported.beginLoad();
+    bool valid = false;
+    std::istringstream stream(text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "bindings=empty") valid = true;
+        if (line.rfind("bind=", 0) == 0) {
+            valid = imported.loadLine(line.substr(5)) || valid;
+            continue;
+        }
+        const size_t start = line.find_first_not_of(" \t");
+        if (start == std::string::npos || line.compare(start, 8, "BINDINGS") != 0) continue;
+        const size_t a = line.find('"', start + 8);
+        if (a == std::string::npos) continue;
+        const size_t b = line.find('"', a + 1);
+        if (b == std::string::npos) continue;
+        const size_t c = line.find('"', b + 1);
+        if (c == std::string::npos) continue;
+        const size_t d = line.find('"', c + 1);
+        if (d == std::string::npos) continue;
+        const std::string command = line.substr(a + 1, b - a - 1);
+        std::string control = line.substr(c + 1, d - c - 1);
+        const std::string options = line.substr(d + 1);
+        bool reverse = options.find("INVERTED") != std::string::npos;
+        std::string device;
+        if (control.size() > 8 && iequals(control.substr(0, 8), "JOYSTICK")) {
+            const size_t space = control.find(' ', 8);
+            if (space == std::string::npos) continue;
+            const std::string slot = control.substr(8, space - 8);
+            if (slot.empty() || slot.find_first_not_of("0123456789") != std::string::npos) continue;
+            device = "slot:" + slot;
+            const std::string input = control.substr(space + 1);
+            if (input.size() >= 7 && iequals(input.substr(0, 7), "Button ")) {
+                control = "Joystick Button " + input.substr(7);
+            } else {
+                int axis = -1;
+                const char* const names[] = {"X", "Y", "Z", "Rx", "Ry", "Rz"};
+                for (int i = 0; i < 6; ++i)
+                    if (iequals(input, names[i]) || iequals(input, (std::string(names[i]) + "-axis").c_str()) ||
+                        iequals(input, (std::string(names[i]) + " axis").c_str())) axis = i;
+                if (iequals(input, "Slider")) axis = 6;
+                if (axis < 0) continue;
+                control = "Joystick Axis " + std::to_string(axis);
+                if (iequals(command, "Forward") || iequals(command, "Steer Left") || iequals(command, "Side Step Left") ||
+                    iequals(command, "Roll Left") || iequals(command, "Decrease Throttle")) control += " -";
+                if (iequals(command, "Backward") || iequals(command, "Steer Right") || iequals(command, "Side Step Right") ||
+                    iequals(command, "Roll Right") || iequals(command, "Increase Throttle")) control += " +";
+                // The original Y-axis profile inverts raw stick motion for the vertical reticle.
+                if (iequals(command, "Target ReticleY")) reverse = !reverse;
+            }
+        }
+        std::string link;
+        if (size_t at = options.find("LINK"); at != std::string::npos) {
+            const size_t p = options.find('"', at);
+            if (p != std::string::npos) {
+                const size_t q = options.find('"', p + 1);
+                if (q != std::string::npos) link = options.substr(p + 1, q - p - 1);
+            }
+        }
+        std::string sensitivity = "0.5";
+        if (size_t at = options.find("SENSITIVITY"); at != std::string::npos) sensitivity = options.substr(at + strlen("SENSITIVITY"));
+        std::string record = command + "|" + control + "|" + link + "|" + sensitivity + "|" + (reverse ? "reverse" : "") + "|" + device;
+        valid = imported.loadLine(record) || valid;
+    }
+    if (valid) *this = std::move(imported);
+    return valid;
 }
 
 const Binding* Bindings::first(Cmd c) const {
@@ -214,8 +491,19 @@ const Binding* Bindings::first(Cmd c) const {
 
 bool Bindings::conflicts(const Binding& b) const {
     for (const Binding& o : list)
-        if (&o != &b && o.kind == b.kind && o.code == b.code && o.link == b.link) return true;
+        if (&o != &b && sameControl(o, b) && o.link == b.link) return true;
     return false;
+}
+
+bool Bindings::sameControl(const Binding& a, const Binding& b) {
+    if (a.kind != b.kind || a.code != b.code) return false;
+    if (!a.device.empty() && !b.device.empty() && a.device != b.device) return false;
+    if (a.kind == Binding::JoystickAxis) {
+        const int dirA = a.reverse ? -a.direction : a.direction;
+        const int dirB = b.reverse ? -b.direction : b.direction;
+        return !dirA || !dirB || dirA == dirB;
+    }
+    return a.direction == b.direction;
 }
 
 bool Bindings::linkOk(const Binding& b, SDL_Keymod mod) const {
@@ -223,21 +511,31 @@ bool Bindings::linkOk(const Binding& b, SDL_Keymod mod) const {
     // an unlinked binding gives way while a modifier is held that another binding of the same control is linked to
     // (E is Nearest Enemy, Ctrl+E ECM Enable)
     for (const Binding& o : list)
-        if (o.link && o.kind == b.kind && o.code == b.code && modHeld(o.link, mod)) return false;
+        if (o.link && sameControl(o, b) && modHeld(o.link, mod)) return false;
     return true;
 }
 
-bool Bindings::held(Cmd c, const bool* keys, SDL_MouseButtonFlags buttons) const {
-    SDL_Keymod mod = SDL_GetModState();
-    for (const Binding& b : list) {
-        if (b.cmd != c || !linkOk(b, mod)) continue;
-        if (b.kind == Binding::Key && keys && b.code > 0 && b.code < SDL_SCANCODE_COUNT && keys[b.code]) return true;
-        if (b.kind == Binding::MouseButton && (buttons & SDL_BUTTON_MASK(sdlButton(b.code)))) return true;
-    }
-    return false;
+bool Bindings::held(Cmd c, const bool* keys, SDL_MouseButtonFlags buttons, const Joysticks* joysticks) const {
+    return strength(c, keys, buttons, joysticks) >= 0.65f;
 }
 
-bool Bindings::pressed(Cmd c, const SDL_Event& ev) const {
+float Bindings::strength(Cmd c, const bool* keys, SDL_MouseButtonFlags buttons, const Joysticks* joysticks) const {
+    SDL_Keymod mod = SDL_GetModState();
+    float value = 0;
+    for (const Binding& b : list) {
+        if (b.cmd != c || !linkOk(b, mod)) continue;
+        if (b.kind == Binding::Key && keys && b.code > 0 && b.code < SDL_SCANCODE_COUNT && keys[b.code]) return 1;
+        if (b.kind == Binding::MouseButton && (buttons & SDL_BUTTON_MASK(sdlButton(b.code)))) return 1;
+        if (joysticks && b.kind >= Binding::JoystickButton) {
+            float strength = joysticks->strength(b);
+            if (b.kind == Binding::JoystickAxis && info(c).axis) strength = std::min(1.f, strength * (2 * b.sens));
+            value = std::max(value, strength);
+        }
+    }
+    return value;
+}
+
+bool Bindings::pressed(Cmd c, const SDL_Event& ev, const Joysticks* joysticks) const {
     for (const Binding& b : list) {
         if (b.cmd != c) continue;
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && b.kind == Binding::Key && int(ev.key.scancode) == b.code &&
@@ -246,13 +544,23 @@ bool Bindings::pressed(Cmd c, const SDL_Event& ev) const {
         if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && b.kind == Binding::MouseButton && ev.button.button == sdlButton(b.code) &&
             linkOk(b, SDL_GetModState()))
             return true;
+        if (joysticks && joysticks->pressed(b, ev) && linkOk(b, SDL_GetModState())) return true;
     }
     return false;
 }
 
+std::optional<Bindings::AxisPosition> Bindings::joystickPosition(Cmd c, const Joysticks& joysticks) const {
+    for (const Binding& b : list) {
+        if (b.cmd != c || b.kind != Binding::JoystickAxis || !linkOk(b, SDL_GetModState())) continue;
+        if (auto value = joysticks.position(b)) return AxisPosition{*value, b.sens};
+    }
+    return {};
+}
+
 float Bindings::axisScale(Cmd c, int axis) const {
     for (const Binding& b : list)
-        if (b.cmd == c && b.kind == Binding::MouseAxis && b.code == axis) return b.reverse ? -b.sens : b.sens;
+        if (b.cmd == c && b.kind == Binding::MouseAxis && b.code == axis && linkOk(b, SDL_GetModState()))
+            return b.reverse ? -b.sens : b.sens;
     return 0.f;
 }
 

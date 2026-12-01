@@ -103,7 +103,7 @@ For the core states the state index equals the `.XB` set: 0 stand, 1 walk cycle,
 ## Gear definitions (`FUN_1004bcf0`)
 Top-level tokens until 0: `0x15a` Targeting_ID u32; `0x9d` Alternate_Geometry block (`0x9f` MAX_RADIUS f32, `0x9e` Alg STR × LODs);
 `0x9c` Geometry_Files block (f32, STR); `0xa0` Animations_Script STR (.ECY); `0xa1` script STR; `0xa2` Hard_Point block
-(`0xa4..0xac` HP1..HP8 + weapon keyword); `0x85` Damage_Hierarchy block; `0x88` Detection block (0x89-0x8e f32);
+(`0xa4..0xac` HP1..HP9); `0x85` Damage_Hierarchy block; `0x88` Detection block (0x89-0x8e f32);
 `0x8f` Stats block (0x90 Sensors, 0x91 FireControl, 0x92 Armor, 0x93 Size, 0x94 Maneuverability, 0x95/0x96 Movement u32;
 0x97 MaxWalkSpeed f32, 0x98 MaxRunSpeed f32, 0x99/0x9a foot f32, 0x9b PerksFlaws u32 u32); `0xa3` Sound_File block
 (0xaf motor, 0xb0 steps, 0xae destruction, 0xad damage, 0xb1 wheels STR); `0xad` u32; `0xb2` Detailled_Map STR.
@@ -124,7 +124,10 @@ rig also has `frm-POV` (pilot eye), `frm-HP1`…`frm-hp8` (hardpoints; HP1 hangs
 `0x82` grenade, `0x84` haywire, `0x159` remote grenade); `0x6f` Alternate_Geometry block (STR LODs);
 `0x6e` Geometry_File (`crc, size, STR`); `0x71` Bullet_Geometry_File STR. All 200 entries parse exactly.
 
-Gear `Hard_Point` entries are `HPn weaponKeyword count` (keywords 0xb3 LightAutoCanon … 0xc3 BattleAxe).
+Gear `Hard_Point` blocks begin with a record count and an opening brace. Each entry contains a hardpoint keyword, a
+weapon family keyword and an index into `MstrWpns.bin`. The family selects the original weapon factory. The table entry
+supplies the actual weapon and ammunition. For example, T03 assigns the AGM at index 9 to hardpoint 2. Family
+`0xc1` uses the built-in unarmed weapon (`FUN_100e0af0`).
 
 ## Mission paths (`0xcb`, FUN_1008d160)
 Tokens until `1`: `0xcc` Name STR, `0xcf` Rep_File STR, `0xcd` Anchor f32×3, `0xce` Control_Point f32×3 (relative to
@@ -1397,6 +1400,10 @@ unit or structure inside the radius the same damage word, delayed by distance / 
 - Targeting (`FUN_10114210`): the target +0x1d0 changes only on the keys: Target At Reticle (the object the reticle's
   ray found, +0x1ec → +0x1bc), Target Cycle / Previous Target (index +0x1d8 through the current contact list +0x1cc),
   Nearest Enemy (the enemy list +0x1c8), Target Friendly (the friendly list +0x1c4); Targeting OFF clears it.
+- Radar Zoom (`FUN_10112ef0`) increases the radar radius at +0x730 by 50 m. It wraps from 400 m to 50 m. The HUD
+  displays the corresponding diameter.
+- The HUD toggle cycles three states (global `DAT_101dc338`, `FUN_10063cea`). The seven primary HUD colours come
+  from the RGBA table at `DAT_1015d1d0`.
 - Squad commands (`FUN_100d1bc0`) read the six squad command keys; Command Group (0x10297158) is kept by the comms
   menu object (`FUN_1011efd0`, +0x58b8).
 

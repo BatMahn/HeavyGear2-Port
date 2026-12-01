@@ -115,6 +115,11 @@ public:
     // test hook (HG2_WEAPON): arm the player's selected slot with the named MstrWpns weapon, unlimited ammo
     bool testWeapon(const std::string& name);
     void nextWeapon();
+    bool changeHandWeapon();
+    bool pickUpOrDropWeapon(const Vec3& position);
+    void cycleGrenade();
+    bool throwGrenade(const Vec3& position, const Vec3& aim);
+    std::string grenadeStatus() const;
     // Fire the shooter's selected weapon from `muzzle` toward `aim` (world point). False if not ready / empty.
     bool fire(const Vec3& muzzle, const Vec3& aim) { return fire(playerObject_, muzzle, aim); }
     bool fire(int shooter, const Vec3& muzzle, const Vec3& aim);
@@ -201,6 +206,7 @@ public:
     Particles* particles = nullptr;  // effects for hits, explosions and muzzle flashes when set
 
 private:
+    void emitShot(int shooter, const WeaponDef& weapon, const Vec3& muzzle, const Vec3& aim, int target);
     void updateSensors(float dt);
     Vec3 sensorAxis(int object) const;  // the visual sensor's view axis (see updateSensors)
     static constexpr float kSensorZ = -1.f;  // row 2 points to the back: the test is (viewer - unit) . row 2 > 0.707
@@ -231,6 +237,9 @@ private:
     struct Unit {
         std::vector<Loadout> loadout;
         int selected = 0;
+        int hand = -1;
+        int grenade = -1;
+        float handDamage = 0;
         float hp = 0, maxHp = 0;
         bool invincible = false;
         bool remote = false;
@@ -278,6 +287,13 @@ private:
         float vacuum = 0;           // +0x1330: the same in space without Zero-G Movement
     };
     std::map<int, Unit> units_;
+    WeaponDef bareHands_;
+    static bool handWeapon(const Loadout& weapon) { return weapon.slot == 1 && weapon.def->type <= 2; }
+    static bool grenadeWeapon(const Loadout& weapon) {
+        return weapon.def->type == 3 || weapon.def->type == 7 || weapon.def->type == 0x84;
+    }
+    void resetWeaponSelection(Unit& unit);
+    bool fireSelected(int shooter, Unit& unit, int index, const Vec3& muzzle, const Vec3& aim);
     int field(int object, int word, int shift, int width) const {
         auto it = units_.find(object);
         if (it == units_.end()) return 0;
@@ -295,7 +311,7 @@ private:
     struct Flash { Vec3 pos; float age, size; };
     // FUN_100632e0: a weapon left lying where an ejected pilot's gear stood (a copy of its slot-0 weapon object,
     // the gear's own transform, the gear's rounds for it; +0x300 = 40 s, run down only in network play)
-    struct Dropped { const WeaponDef* def; Mat4 world; int ammo; float life; };
+    struct Dropped { Loadout weapon; Mat4 world; float life; bool broken = false; };
     std::vector<Dropped> dropped_;
     struct Shell { Vec3 pos, vel; int trail = 0; };         // ArtilleryStrike shells in flight
     struct Blast { int object; float wait, damage; Vec3 at; int shooter = -1; uint32_t mask = 0xe; bool haywire = false; float share = 0; };  // explosion damage on its way (dist / 60 s)

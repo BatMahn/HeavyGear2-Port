@@ -82,7 +82,8 @@ public:
     void follow(int object, int leader, int group, int slot);
     // The squad formation (FUN_100be4f0 on the tables of FUN_100be020 and the user squad's preset FUN_100d2e90 #4,
     // separation 64): where member `slot` of group `group` stands for a leader at `at` with matrix rows axis0 / axis2
-    static Vec3 formationPoint(int group, int slot, const Vec3& at, const Vec3& axis0, const Vec3& axis2);
+    static Vec3 formationPoint(int group, int slot, const Vec3& at, const Vec3& axis0, const Vec3& axis2,
+                               int preset = 4, float separation = 64.f);
     static void yawAxes(float yaw, Vec3& axis0, Vec3& axis2);  // rows 0 and 2 of a gear's matrix for a heading
     int mode(int object) const { const Unit* u = find(object); return u ? u->mode : 0; }  // brain +0x44
     // back into the fight from scratch (a pooled fountain unit, an instant-action respawn): the unit is rebuilt
@@ -90,9 +91,17 @@ public:
     bool respawn(int object);
     // The user's squad commands (the original's key bindings, FUN_100d1bc0): attack / defend the user's target,
     // hold ground, regroup, fire at will, go to the selected nav point.
-    enum SquadOrder { OrderFollow = 0, OrderAttack, OrderDefend, OrderHold, OrderFireAtWill, OrderGoto, OrderRegroup };
-    void squadOrder(int leader, int order, int object, const Vec3& pos);
-    int squadSize(int leader) const;
+    enum SquadOrder { OrderFollow = 0, OrderAttack, OrderDefend, OrderHold, OrderFireAtWill, OrderGoto, OrderRegroup, OrderScout };
+    void squadOrder(int leader, int order, int object, const Vec3& pos, int group = -1, int member = -1);
+    enum class Engagement { FireAtWill, ReturnFire, HoldFire };
+    enum class SquadTactic { Auto, Frontal, Left, Right };
+    void squadEngagement(int leader, Engagement engagement, int group = -1, int member = -1);
+    void squadTactic(int leader, SquadTactic tactic, int group = -1, int member = -1);
+    void squadSeparation(int leader, float meters, int group = -1);
+    void squadFormation(int leader, int preset, int group = -1);
+    struct SquadSettings { int engagement = -1, tactic = -1, formation = -1, spacing = -1; };
+    SquadSettings squadSettings(int leader, int group, int member) const;
+    int squadSize(int leader, int group = -1, int member = -1) const;
     void setAutoSleep(int object, bool on) { if (Unit* u = find(object)) u->autoSleep = on, u->dozing = u->dozing && on; }
     bool dozing(int object) const { const Unit* u = find(object); return u && u->dozing; }
     bool teleport(int object, const Vec3& p);
@@ -171,8 +180,8 @@ private:
         int mode = 0;               // +0x44: 0 non-combat, 1 combat, 2 post-combat
         float combatTimer = 0;      // +0x4c
         float postTimer = 0;        // +0x50
-        bool holdFire = false;      // +0xe6: never engage (squad Hold Fire)
-        bool noSeenEngage = false;  // +0xe7: don't engage just for having seen an enemy a while
+        Engagement engagement = Engagement::FireAtWill;
+        SquadTactic squadTactic = SquadTactic::Auto;
         bool enemyIn = false, friendIn = false, inCombat = false;
         float clock = 0;
         Vec3 lastTargetPos;
@@ -197,6 +206,7 @@ private:
         float dozeCheck = 0;
         int leader = -1;            // squad formation
         int order = 0, orderObj = -1;  // squad command (SquadOrder) and its object
+        int scoutLeg = -1;
         Vec3 orderPos;
         bool scriptStance = false;  // the script set posture / skates
         int fgroup = 0, fslot = 0;  // squad formation group (A / B) and member index in it
@@ -241,11 +251,20 @@ private:
     bool targetable(int object) const { auto it = untargetable_.find(object); return it == untargetable_.end() || !it->second; }   // FUN_100dd910's per-tactic use counts (+0x14)
     void scan(Unit& u, float dt);
     // a squad's formation frame (+0x1100: the leader's pose when last re-formed) and its 1 s re-assignment clock (+0x490)
-    struct SquadFrame { Vec3 pos, axis0, axis2; float timer = 0; bool set = false; };
+    struct SquadFrame {
+        Vec3 pos, axis0, axis2;
+        float timer = 0;
+        bool set = false;
+        float separation[2] = {64.f, 64.f};
+        int preset[2] = {4, 4};
+    };
     std::map<int, SquadFrame> squads_;
     bool leaderPose(int leader, Vec3& pos, Vec3& axis0, Vec3& axis2, float& speed, float& vmax) const;
     void formation(float dt);   // FUN_100d04c0 per squad
     void assignSlots(int leader, const SquadFrame& f);  // FUN_100cd370
+    static bool receiving(const Unit& unit, int leader, int group, int member) {
+        return unit.leader == leader && (group < 0 || unit.fgroup == group) && (member < 0 || unit.object == member);
+    }
     Unit* find(int object);
     const Unit* find(int object) const;
     bool positionOf(int object, Vec3& out) const;

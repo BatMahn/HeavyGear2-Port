@@ -323,23 +323,34 @@ const FormVariant* formVariant(int type, int variant) {
 // variant 3 about (0, 0.5), group B formation 0 variant 1 about (-0.3, -0.5) — at separation 64 (+0xaa8 / +0x10d8,
 // FUN_100cbcd0; SetUserSquadSeparation changes it, which no shipped mission does)
 struct FormGroup { int type, variant; float ox, oz; };
-const FormGroup kUserSquad[2] = {{0, 3, 0.f, 0.5f}, {0, 1, -0.3f, -0.5f}};
-const float kSeparation = 64.f;
+constexpr FormGroup kSquadFormations[][2] = {
+    {{0, 4, 0, 0}, {0, 0, 0, 0}},          // Line Abreast
+    {{2, 1, -2.5f, 1}, {2, 2, -2.5f, -1}}, // Semi Circle
+    {{0, 2, 0, 0}, {0, 2, -2, 0}},          // Column
+    {{0, 2, 0, -0.8f}, {0, 2, -0.5f, 0.8f}}, // Staggered Column
+    {{0, 3, 0, 0.5f}, {0, 1, -0.3f, -0.5f}}, // Vee
+    {{0, 5, 0.3f, 0.5f}, {0, 7, 0.3f, -0.5f}}, // Wedge
+    {{0, 5, 0, 0}, {0, 1, 0, 0}},            // Echelon Left 1
+    {{0, 3, 0, 0}, {0, 7, 0, 0}},            // Echelon Right 1
+    {{0, 2, 0, 0}, {0, 1, -0.3f, -0.5f}},   // Echelon Left 2
+    {{0, 3, 0, 0.5f}, {0, 2, 0, 0}},         // Echelon Right 2
+};
 }  // namespace
 
 void AiSystem::yawAxes(float yaw, Vec3& axis0, Vec3& axis2) {
     axis0 = Vec3(std::cos(yaw), 0, -std::sin(yaw)), axis2 = Vec3(std::sin(yaw), 0, std::cos(yaw));  // Mat4::rotY rows
 }
 
-Vec3 AiSystem::formationPoint(int group, int slot, const Vec3& at, const Vec3& axis0, const Vec3& axis2) {
+Vec3 AiSystem::formationPoint(int group, int slot, const Vec3& at, const Vec3& axis0, const Vec3& axis2,
+                              int preset, float separation) {
     // FUN_100be4f0: past slot 3 (or an unknown formation) the leader's own spot; otherwise
     // at + s (x - ox) row2 + s (z - oz) row0 (row 2 because the world's +0x14d is clear in single player)
-    if (group < 0 || group > 1 || slot < 0 || slot > 3) return at;
-    const FormGroup& g = kUserSquad[group];
+    if (group < 0 || group > 1 || slot < 0 || slot > 3 || preset < 0 || size_t(preset) >= std::size(kSquadFormations))
+        return at;
+    const FormGroup& g = kSquadFormations[preset][group];
     const FormVariant* v = formVariant(g.type, g.variant);
     if (!v) return at;
-    float a = kSeparation * v->x[slot] - kSeparation * g.ox, b = kSeparation * v->z[slot] - kSeparation * g.oz;
-    return at + axis2 * a + axis0 * b;
+    return at + axis2 * (separation * (v->x[slot] - g.ox)) + axis0 * (separation * (v->z[slot] - g.oz));
 }
 
 bool AiSystem::leaderPose(int leader, Vec3& pos, Vec3& axis0, Vec3& axis2, float& speed, float& vmax) const {
@@ -384,16 +395,24 @@ void AiSystem::assignSlots(int leader, const SquadFrame& f) {
     // FUN_100cd370: the first four members (in group order A0, B0, A1, B1, ...) share the four points A0, A1, B0, B1
     // by the permutation (lexicographic table at squad +0x30) with the least sum of squared distances, stopping early
     // below 16; any further member takes its own group slot
+    auto point = [&](int group, int slot) {
+        return formationPoint(group, slot, f.pos, f.axis0, f.axis2, f.preset[group], f.separation[group]);
+    };
+    if (f.preset[0] != f.preset[1] || f.separation[0] != f.separation[1]) {
+        for (auto& u : units_)
+            if (u.leader == leader && u.fgroup >= 0 && u.fgroup < 2 && combat_->alive(u.object))
+                u.slotPos = point(u.fgroup, u.fslot), u.haveSlot = true;
+        return;
+    }
     std::vector<Unit*> m;
     for (int idx = 0; idx < 4; idx++)
         for (int grp = 0; grp < 2; grp++)
             for (auto& u : units_)
                 if (u.leader == leader && u.fgroup == grp && u.fslot == idx && combat_->alive(u.object)) {
                     if (m.size() < 4) m.push_back(&u);
-                    else u.slotPos = formationPoint(grp, idx, f.pos, f.axis0, f.axis2), u.haveSlot = true;
+                    else u.slotPos = point(grp, idx), u.haveSlot = true;
                 }
-    Vec3 pts[4] = {formationPoint(0, 0, f.pos, f.axis0, f.axis2), formationPoint(0, 1, f.pos, f.axis0, f.axis2),
-                   formationPoint(1, 0, f.pos, f.axis0, f.axis2), formationPoint(1, 1, f.pos, f.axis0, f.axis2)};
+    Vec3 pts[4] = {point(0, 0), point(0, 1), point(1, 0), point(1, 1)};
     int perm[4] = {0, 1, 2, 3}, best[4] = {0, 1, 2, 3};
     double bestSum = 1e30;
     do {
@@ -413,36 +432,102 @@ void AiSystem::assignSlots(int leader, const SquadFrame& f) {
                     m[j]->body.position().z);
 }
 
-void AiSystem::squadOrder(int leader, int order, int object, const Vec3& pos) {
+void AiSystem::squadOrder(int leader, int order, int object, const Vec3& pos, int group, int member) {
     // The user's squad commands (FUN_100d1bc0). Attack / Defend give the mates the user's target as a locked target /
     // SquadMateDefend charge; Hold and Go To run SquadMateGuard on a point (Go To: the mate's formation offset round
     // the nav point, FUN_100cef60 -> FUN_100be4f0); Fire At Will clears the hold-fire flags (FUN_100cfd00(mate, 0):
     // +0xe6 / +0xe7); Regroup drops the order and goes back to SquadMateFollow.
     for (auto& u : units_) {
         if (u.leader != leader || !combat_->alive(u.object)) continue;
+        if ((group >= 0 && u.fgroup != group) || (member >= 0 && u.object != member)) continue;
         u.order = order, u.orderObj = object, u.orderPos = pos;
+        u.scoutLeg = -1;
         u.braked = false;
         u.forced = order == OrderAttack ? object : -1;
         if (order == OrderAttack) u.target = object, u.targetHold = 0;
         if (order == OrderHold) u.orderPos = u.body.position();
-        if (order == OrderFireAtWill) u.holdFire = false, u.noSeenEngage = false, u.order = OrderFollow;
+        if (order == OrderFireAtWill) u.engagement = Engagement::FireAtWill, u.order = OrderFollow;
         if (order == OrderRegroup) u.order = OrderFollow;
-        if (order == OrderGoto) {
+        if ((order == OrderGoto || order == OrderScout) && member < 0) {
             // FUN_100cef60: the group's formation frame moved onto the nav point, member i at slot i
             Vec3 lp, a0, a2;
             float sp, vm;
             if (!leaderPose(leader, lp, a0, a2, sp, vm)) yawAxes(0, a0, a2);
             auto it = squads_.find(leader);
             if (it != squads_.end() && it->second.set) a0 = it->second.axis0, a2 = it->second.axis2;
-            u.orderPos = formationPoint(u.fgroup, u.fslot, pos, a0, a2);
+            if (it != squads_.end() && u.fgroup >= 0 && u.fgroup < 2)
+                u.orderPos = formationPoint(u.fgroup, u.fslot, pos, a0, a2, it->second.preset[u.fgroup], it->second.separation[u.fgroup]);
+            else
+                u.orderPos = formationPoint(u.fgroup, u.fslot, pos, a0, a2);
         }
     }
 }
 
-int AiSystem::squadSize(int leader) const {
+void AiSystem::squadEngagement(int leader, Engagement engagement, int group, int member) {
+    for (auto& u : units_)
+        if (receiving(u, leader, group, member) && combat_->alive(u.object)) u.engagement = engagement;
+}
+
+void AiSystem::squadTactic(int leader, SquadTactic tactic, int group, int member) {
+    for (auto& u : units_) {
+        if (!receiving(u, leader, group, member) || !combat_->alive(u.object)) continue;
+        u.squadTactic = tactic;
+        if (u.mode == 1) {
+            u.orders.clear();
+            u.step = 0;
+            u.tactic = pickTactic(u, u.mode);
+        }
+    }
+}
+
+void AiSystem::squadSeparation(int leader, float meters, int group) {
+    SquadFrame& f = squads_[leader];
+    for (int i = 0; i < 2; ++i)
+        if (group < 0 || group == i) f.separation[i] = meters;
+    if (f.set) assignSlots(leader, f);
+}
+
+void AiSystem::squadFormation(int leader, int preset, int group) {
+    if (preset < 0 || size_t(preset) >= std::size(kSquadFormations)) return;
+    SquadFrame& f = squads_[leader];
+    for (int i = 0; i < 2; ++i)
+        if (group < 0 || group == i) f.preset[i] = preset;
+    if (f.set) assignSlots(leader, f);
+}
+
+AiSystem::SquadSettings AiSystem::squadSettings(int leader, int group, int member) const {
+    SquadSettings settings;
+    auto it = squads_.find(leader);
+    if (member >= 0)
+        if (const Unit* unit = find(member)) group = unit->fgroup;
+    if (it == squads_.end()) {
+        settings.formation = 4, settings.spacing = 1;
+    } else {
+        const auto& frame = it->second;
+        if (group >= 0 || frame.preset[0] == frame.preset[1]) settings.formation = frame.preset[group == 1 ? 1 : 0];
+        if (group >= 0 || frame.separation[0] == frame.separation[1]) {
+            const float spacing = frame.separation[group == 1 ? 1 : 0];
+            settings.spacing = spacing < 64.f ? 0 : spacing > 64.f ? 2 : 1;
+        }
+    }
+    bool first = true;
+    for (const auto& unit : units_) {
+        if (!receiving(unit, leader, group, member) || !combat_->alive(unit.object)) continue;
+        const int engagement = int(unit.engagement), tactic = int(unit.squadTactic);
+        if (first) settings.engagement = engagement, settings.tactic = tactic;
+        else {
+            if (settings.engagement != engagement) settings.engagement = -1;
+            if (settings.tactic != tactic) settings.tactic = -1;
+        }
+        first = false;
+    }
+    return settings;
+}
+
+int AiSystem::squadSize(int leader, int group, int member) const {
     int n = 0;
     for (auto& u : units_)
-        if (u.leader == leader && combat_->alive(u.object)) n++;
+        if (u.leader == leader && (group < 0 || u.fgroup == group) && (member < 0 || u.object == member) && combat_->alive(u.object)) n++;
     return n;
 }
 
@@ -562,6 +647,8 @@ std::string AiSystem::pickTactic(Unit& u, int mode) {
     // FUN_100b9510: the script's tactic for the mode if it applies, else FUN_100dd910: of the class's tactics for the
     // mode that apply, the one used least so far (weight +0x10 = 0 minus uses +0x14; the first registered wins a tie),
     // else the default list (combat DefaultRunAway, post DefaultHoldGround, non-combat DefaultPatrol)
+    static const char* const tactics[] = {"", "frontal", "gearflankleft", "gearflankright"};
+    if (!space_ && mode == 1 && u.squadTactic != SquadTactic::Auto) return tactics[int(u.squadTactic)];
     std::string mine = mode == 1 ? u.combatTactic : mode == 0 ? u.nonCombatTactic : std::string();
     if (!mine.empty() && mine != "default" && mine != "none" && tacticApplies(u, mine, mode)) return mine;
     // Space missions (the tactic table FUN_100dadc0 with its space flag +0xbc set): gears, frames and infantry get
@@ -1048,7 +1135,7 @@ void AiSystem::update(float dt) {
         bool cinematicMode = combatHold_ || u.cinematic;
         if (u.forced >= 0 && !combat_->alive(u.forced)) u.forced = -1;
         if (u.order == OrderAttack && u.forced < 0) u.order = OrderFollow;
-        if (u.order == OrderDefend && (u.orderObj < 0 || !combat_->alive(u.orderObj))) u.order = OrderFollow;
+        if (u.order == OrderDefend && u.orderObj >= 0 && !combat_->alive(u.orderObj)) u.order = OrderFollow;
         if (u.forced >= 0) {
             if (u.target != u.forced) positionOf(u.forced, u.lastKnown);
             u.target = u.forced;
@@ -1099,10 +1186,12 @@ void AiSystem::update(float dt) {
             u.los = u.exposed = u.inRange = false;
         }
         // ---- engage? (the record's +0x40, FUN_100bddd0)
-        bool engage = haveTarget && u.exposed && !u.holdFire &&
-                      ((u.attacker >= 0 && u.hitAgo < R.hitMemory) || (u.nearShooter >= 0 && u.nearAgo < R.hitMemory) ||
-                       u.heardShot || u.nearEnemyDist <= R.engage ||
-                       (!u.noSeenEngage && u.seen >= R.seenTime) || u.target == u.forced);
+        const bool directed = u.target >= 0 && u.target == u.forced;
+        const bool retaliate = (u.attacker >= 0 && u.hitAgo < R.hitMemory) || (u.nearShooter >= 0 && u.nearAgo < R.hitMemory);
+        const bool fireAtWill = u.engagement == Engagement::FireAtWill;
+        const bool fireAllowed = directed || fireAtWill || (u.engagement == Engagement::ReturnFire && retaliate);
+        bool engage = haveTarget && u.exposed && fireAllowed &&
+                      (directed || retaliate || (fireAtWill && (u.heardShot || u.nearEnemyDist <= R.engage || u.seen >= R.seenTime)));
         u.heardShot = false;
         if (u.asleep || !u.canTarget) engage = false;
         // ---- the mode machine (FUN_100b9ae0, +0x44): combat lasts 6 s past the last moment it engages; then the
@@ -1319,7 +1408,18 @@ void AiSystem::update(float dt) {
                         setThrottle(u, in, pathT);
                     }
                 }
-            } else if (u.mobile && u.leader >= 0 && (u.order == OrderHold || u.order == OrderGoto)) {
+            } else if (u.mobile && u.leader >= 0 && u.order == OrderScout) {
+                // Check the ordered point first, then circle it. Combat may interrupt the survey at any point.
+                Vec3 goal = u.orderPos;
+                if (u.scoutLeg >= 0) {
+                    const float bearing = (float(u.scoutLeg) + float(u.fslot + 2 * u.fgroup)) * kPi * 0.5f;
+                    goal += Vec3(std::cos(bearing), 0.f, std::sin(bearing)) * 24.f;
+                }
+                float err;
+                if (steerTo(goal, err) < 6.f) u.scoutLeg = (u.scoutLeg + 1) % 4;
+                else if (std::fabs(err) < 1.2f) setThrottle(u, in, modeT);
+            } else if (u.mobile && u.leader >= 0 && (u.order == OrderHold || u.order == OrderGoto ||
+                       (u.order == OrderDefend && u.orderObj < 0))) {
                 // SquadMateGuard (FUN_100ae0e0): MOVETO the guard point while that brings it nearer; STAND once it
                 // stops gaining (blocked, or there). A new order resets the best distance.
                 float err, dist = steerTo(u.orderPos, err);
@@ -1456,7 +1556,7 @@ void AiSystem::update(float dt) {
             // FUN_100efaf0: melee always; else the lead point within Max_Range and within the target's bounding radius of
             // the gun's line, FUN_100b63f0) is on and no friend or neutral nearer than the target + 5 m is in the line
             // of fire (FUN_100b7e00 -> FUN_100bab20 / FUN_100b64a0)
-            if (u.trigger && !u.holdFire) {
+            if (u.trigger && fireAllowed) {
                 if (u.resting && (u.restTimer -= dt) <= 1e-5f) {
                     u.resting = false, u.burstFired = 0;
                     int ammo = combat_->ammoLeft(u.object);

@@ -106,9 +106,10 @@ public:
 
     // Mission user interface driven by the scripts (objectives, nav checkpoints, centre-screen text).
     struct Objective { std::string text; int status = 0; };  // status 1 active, 2 complete, 3 failed
-    struct Checkpoint { bool active = false; float pos[3] = {0, 0, 0}; int unit = -1; std::string label; };
+    struct Checkpoint { bool active = false; float pos[3] = {0, 0, 0}; int unit = -1; std::string label; bool userPlaced = false; };
     Objective objectives[8];
     Checkpoint checkpoints[26];
+    bool tacticalAccess = true;
     int selectedCheckpoint = -1;
     std::string screenText;
     float screenTextUntil = 0;
@@ -149,6 +150,8 @@ public:
     void startCinematic(ScriptVM& vm, int kind, const std::string& path, int endSig, int skipSig, float duration);
     const std::string& message(int index) const;  // the mission's UserMessageFile line
     bool checkpointPosition(int id, float out[3]);
+    bool addNavPoint(float x, float y, float z);
+    void removeNavPoint(int id);
     void selectCheckpoint(int id);
     void stepCheckpoint(int dir);
 

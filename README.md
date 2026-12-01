@@ -10,7 +10,7 @@ installation needed).
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
-## Status (v0.30.1) — the whole single-player game
+## Status (v0.30.2)
 
 The game now starts in the original shell, drawn from the game's own layouts and artwork:
 
@@ -362,6 +362,11 @@ Controls are the original's defaults (the shell's Reset Default set, `Shell\Bind
 training messages match; Options → Controls rebinds them (saved in `settings.cfg`). Movement is on the numeric pad as
 in the original, so on a laptop without one, rebind movement there first:
 
+Options → Controls accepts joystick axes, hats and buttons alongside keyboard and mouse input. Use Load to import
+a disc profile from `Shell/Bindings` or load a custom profile. Save exports the current bindings and Accept applies them.
+Vintage DirectInput controllers and modern SDL devices may order axes and buttons differently. Use Change Key
+to rebind any control that your hardware reports differently.
+
 | Action | Keys |
 |---|---|
 | Forward / back, turn | pad `8` `2` `4` `6` (held: full forward; turning alone drives at a crawl) |
@@ -372,18 +377,28 @@ in the original, so on a laptop without one, rebind movement there first:
 | SMS skates on/off (when stopped) | pad `0` (`Ins`) |
 | Aim (the reticle, 30° left/right, 20° up/down), centre it | mouse, pad `5` |
 | Fire, next weapon | left mouse button, right mouse button (`1`–`8` select a weapon) |
+| Change hand weapon, pick up or drop weapon | Right Shift, `/` in single-player |
+| Select grenade, throw grenade | `B`, `G` in single-player |
+| Aim targeting laser, place a nav point | Hold `L`, then press `S` in single-player |
 | Target under the reticle, next / previous, nearest enemy, nearest friendly | `R`, `T` / `Y`, `E`, `F` |
 | Sensors active / passive, ECM on | `A`, `Ctrl`+`E` |
 | Internal / external view | `Ctrl`+`C` |
 | Rotate / tilt external camera, zoom | arrow keys, `Home` / `End` or mouse wheel |
 | Next nav point | `N` |
+| Tactical map, mission objectives, quick squad orders | `Tab`, `O`, `C` in single-player |
 | Squad commands | `Ctrl`+`T` attack my target, `Ctrl`+`D` defend my target, `Ctrl`+`S` hold ground, `Ctrl`+`R` regroup, `Ctrl`+`A` fire at will, `Ctrl`+`G` go to nav point |
+| Radar zoom | `Z` in single-player |
+| HUD display mode, HUD colour | `Ctrl`+`H`, `Alt`+`H` in single-player |
 | Skip camera flight | `Space` (or pad `Enter`) |
 | Music on/off, sniper zoom (Sniper Systems) | `M`, `V` |
 | Pause menu (resume / abort / quit) | `Esc` |
 
-The other commands of the original's list (grenades, artillery, laser targeting, radar zoom, imaging, HUD toggles,
-tactical map, goals, console, chat and taunts, the command menu) can be bound but do nothing yet. `HG2_FREECAM=1`
+On the tactical map, click a checkpoint or a contact to select it. The squad panel can address the whole squad,
+either fire team, or one squadmate. Set Nav Point lets you place a checkpoint. Right-click a checkpoint you placed
+to remove it. Use Combat Settings to choose how the recipients engage and move in formation. In the cockpit, press
+`C` and use the displayed number keys to choose a recipient and give an order.
+
+Imaging, the simulation console, chat and taunts are still pending. `HG2_FREECAM=1`
 starts a mission in a free camera for looking around (mouse look, `WASD`, `Space` / `Ctrl` up / down, `Shift` fast;
 `F1` back to the gear and again).
 

@@ -21,7 +21,7 @@ struct GearDef {
     // where the feet come down; defaults 0 and 0.5 (FUN_10035460's constructor)
     float leftFoot = 0.f, rightFoot = 0.5f;
     float detection[6] = {};  // IR/UV, Radar, Heat, Ultrasonic, Motion, Magnetic
-    struct Hardpoint { int slot; int weapon; int ammo; };  // weapon = keyword 0xb3..0xc3
+    struct Hardpoint { int slot; int weapon; int definition; };  // weapon keyword and MstrWpns.bin definition index
     std::vector<Hardpoint> hardpoints;
     std::string soundMotor, soundSteps, soundDestruction, soundDamage, soundWheels;
     // Damage_Hierarchy (0x85): model frames that take damage, with a 3-bit system class and a 6-bit armour value

@@ -178,6 +178,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!app.offscreen) {
+        app.joysticks.init();
         SDL_WindowFlags fl = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (app.settings.fullscreen ? SDL_WINDOW_FULLSCREEN : 0);
         app.win = SDL_CreateWindow("Heavy Gear II", app.width, app.height, fl);
         SDL_HideCursor();  // the shell and the pause menu draw the game's own pointer
@@ -231,8 +232,10 @@ int main(int argc, char** argv) {
         Uint64 t0 = SDL_GetTicks();
         while (ok && !net.startReceived && SDL_GetTicks() - t0 < 120000) {
             SDL_Event ev;
-            while (SDL_PollEvent(&ev))
+            while (SDL_PollEvent(&ev)) {
+                app.joysticks.event(ev);
                 if (ev.type == SDL_EVENT_QUIT) ok = false;
+            }
             if (!net.poll()) ok = false;
             if (net.isHost() && int(net.players().size()) >= mpHost) net.start();
             SDL_Delay(10);
@@ -310,6 +313,7 @@ int main(int argc, char** argv) {
         }
     }
     app.audio.shutdown();
+    app.joysticks.shutdown();
     app.r.shutdown();
     if (app.win) SDL_DestroyWindow(app.win);
     SDL_Quit();
