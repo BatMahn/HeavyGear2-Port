@@ -22,7 +22,7 @@ const CmdInfo kCmds[] = {
     {"Change Weapon", 1, false}, {"Pick Up Weapon", 1, false}, {"Change Grenade", 1, false}, {"Throw Grenade", 1, false},
     {"Fire Artillery Strike", 1, false}, {"Target Cycle", 1, false}, {"Previous Target", 1, false},
     {"Nearest Enemy", 1, false}, {"Target Friendly", 1, false}, {"Target At Reticle", 1, false},
-    {"Laser Targeting", 1, false}, {"Radar Zoom", 1, false}, {"Active Radar Config", 1, false},
+    {"Laser Targeting", 1, false}, {"Targeting OFF", 1, false}, {"Radar Zoom", 1, false}, {"Active Radar Config", 1, false},
     {"Imaging System", 1, false}, {"HUD Display ON-OFF", 1, false}, {"HUD Color", 1, false}, {"ECM Enable", 1, false},
     {"Tactical Map", 2, false}, {"Stats Display Toggle", 2, false}, {"General Chat", 2, false}, {"Team Chat", 2, false},
     {"User Taunt 1", 2, false}, {"User Taunt 2", 2, false}, {"User Taunt 3", 2, false}, {"User Taunt 4", 2, false},

@@ -81,7 +81,8 @@ struct Terrain {
     std::vector<TerrainTile> tiles;  // 128*128, row = z
     std::vector<Vec3> table;         // trailing 256 vectors
     float height(int gx, int gz) const;  // 16-unit grid vertex (0..256)
-    float sample(float x, float z) const;  // bilinear world height using each tile's own grid
+    float sample(float x, float z) const;  // triangle height using each tile's own grid
+    float trace(const Vec3& from, const Vec3& to) const;  // fraction at first ground contact, >1 on a miss
     // Unit normal of the drawn triangle under a point (the plane `sample` follows).
     Vec3 normal(float x, float z) const;
     // A cell's diagonal: true splits it (ix, iz)-(ix+1, iz+1), false (ix+1, iz)-(ix, iz+1) (attribute bit 15).

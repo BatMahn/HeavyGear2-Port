@@ -10,7 +10,7 @@ installation needed).
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
-## Status (v0.30.2)
+## Status (v0.30.3)
 
 The game now starts in the original shell, drawn from the game's own layouts and artwork:
 
@@ -52,8 +52,9 @@ The game now starts in the original shell, drawn from the game's own layouts and
   the reticle, E nearest enemy), bracketed on the HUD.
 - **Sensors and ECM** (0.29, the original's model): each sensor tests a contact's concealment (standing 0.15,
   kneeling 0.25, prone 0.4, plus Stealth, halved while the contact's own sensors are active) and raises its signal;
-  near misses and hits give a shooter away. The radar scope shows only detected contacts within 300 m, and you can
-  only target what your side has detected. `A` switches your sensors between active and passive; `Ctrl+E` switches on
+  near misses and hits give a shooter away. The radar scope shows detected contacts within its current range. In
+  single-player, `R` can also select a visible target directly under the crosshair. `A` switches your sensors between
+  active and passive. `Ctrl+E` switches on
   ECM, which jams radars inside its field (150–750 m by level) unless their ECCM holds. A jammed radar loses its
   target and guided missiles stop homing.
 - **AI**: there is no random scatter; each unit's fire control caps the share of its shots that hit, and past that
@@ -371,6 +372,7 @@ to rebind any control that your hardware reports differently.
 |---|---|
 | Forward / back, turn | pad `8` `2` `4` `6` (held: full forward; turning alone drives at a crawl) |
 | Sidestep | pad `7` / `9` |
+| Roll while airborne in space | pad `1` / `3` in single-player |
 | Throttle setting | `[` 1/3, `]` 2/3, `\` full, pad `+` / `-` up / down, `=` full stop, `Backspace` reverse |
 | Crouch (stand → kneel → prone) / stand up | pad `/` / pad `*` |
 | Jump, jump jets (gears with the perk) | pad `Enter` (or `Space`), pad `.` |
@@ -379,18 +381,20 @@ to rebind any control that your hardware reports differently.
 | Fire, next weapon | left mouse button, right mouse button (`1`–`8` select a weapon) |
 | Change hand weapon, pick up or drop weapon | Right Shift, `/` in single-player |
 | Select grenade, throw grenade | `B`, `G` in single-player |
-| Aim targeting laser, place a nav point | Hold `L`, then press `S` in single-player |
+| Aim targeting laser, update the ALPHA nav point | Hold `L`, then press `S` in single-player |
 | Target under the reticle, next / previous, nearest enemy, nearest friendly | `R`, `T` / `Y`, `E`, `F` |
 | Sensors active / passive, ECM on | `A`, `Ctrl`+`E` |
 | Internal / external view | `Ctrl`+`C` |
 | Rotate / tilt external camera, zoom | arrow keys, `Home` / `End` or mouse wheel |
+| Cockpit imaging, sniper zoom in / out (Sniper Systems) | `I`, `Home` / `End` in single-player |
 | Next nav point | `N` |
 | Tactical map, mission objectives, quick squad orders | `Tab`, `O`, `C` in single-player |
 | Squad commands | `Ctrl`+`T` attack my target, `Ctrl`+`D` defend my target, `Ctrl`+`S` hold ground, `Ctrl`+`R` regroup, `Ctrl`+`A` fire at will, `Ctrl`+`G` go to nav point |
 | Radar zoom | `Z` in single-player |
 | HUD display mode, HUD colour | `Ctrl`+`H`, `Alt`+`H` in single-player |
 | Skip camera flight | `Space` (or pad `Enter`) |
-| Music on/off, sniper zoom (Sniper Systems) | `M`, `V` |
+| Music on/off, toggle 4× sniper zoom | `M`, `V` |
+| Simulation console | Backtick in single-player |
 | Pause menu (resume / abort / quit) | `Esc` |
 
 On the tactical map, click a checkpoint or a contact to select it. The squad panel can address the whole squad,
@@ -398,7 +402,12 @@ either fire team, or one squadmate. Set Nav Point lets you place a checkpoint. R
 to remove it. Use Combat Settings to choose how the recipients engage and move in formation. In the cockpit, press
 `C` and use the displayed number keys to choose a recipient and give an order.
 
-Imaging, the simulation console, chat and taunts are still pending. `HG2_FREECAM=1`
+In the simulation console, type `help` to list the available commands. Use `set all`, `set sfx`, `set voice`, or
+`set audioTrack` followed by a number from 0 to 100 to adjust mission audio. `set mission 0`, `set mission 1`,
+and `set mission 2` force success, partial success, and failure respectively. `self destruct engage` destroys
+the player's gear.
+
+`HG2_FREECAM=1`
 starts a mission in a free camera for looking around (mouse look, `WASD`, `Space` / `Ctrl` up / down, `Shift` fast;
 `F1` back to the gear and again).
 

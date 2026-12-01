@@ -46,6 +46,7 @@ struct FrameParams {
     Vec3 fogColor{0.5f, 0.5f, 0.5f};
     float fogStart = 100, fogEnd = 300, fogIntensity = 1;
     Vec3 clearColor{0.2f, 0.2f, 0.25f};
+    bool imaging = false;
 };
 
 class Renderer {

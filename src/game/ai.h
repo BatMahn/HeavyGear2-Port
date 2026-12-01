@@ -151,7 +151,7 @@ private:
         Vec3 detourGoal, lastSteer;
         float detourCheck = 0;
         bool wantRoute = false;
-        bool pathPaused = false;
+        float pathPause = 0.f;
         float speedSet = -1;        // SetSpeed throttle (brain +0x1d4, FUN_100d8790); < 0: the mode's throttle
         // brain (gear +0xd8c)
         float visRange = 250.f;     // SetVisibilityRange (+0x54, default 250 m)

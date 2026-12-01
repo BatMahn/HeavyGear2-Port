@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "../audio/audio.h"
 #include "particles.h"
@@ -267,9 +268,11 @@ void Player::update(float dt, const PlayerInput& in) {
         }
         bool down = in.down, up = in.up;
         if (wantPosture_ >= 0 && std::fabs(thr) < 0.05f && settled && !skating()) {  // scripted posture (SetStandingMode)
-            int cur = postureCode(), rank[3] = {2, 0, 1};  // prone 2, stand 0, kneel 1 steps below standing
-            if (rank[wantPosture_ % 3] > rank[cur % 3]) down = true;
-            else if (rank[wantPosture_ % 3] < rank[cur % 3]) up = true;
+            const int cur = postureCode(), want = wantPosture_ % 3;
+            const int rank[3] = {2, 0, 1};  // steps below standing
+            if (rank[want] > rank[cur]) down = true;
+            else if (rank[want] < rank[cur] || (want == 1 && knockedDown())) up = true;
+            else if (pilot) wantPosture_ = -1;
         }
         if (!pilot && knockedDown() && done) up = true;  // AI bodies get up once the fall has played
         // Crouch / Stand Up go to the state machine as they are (it ignores them where the ECY has no transition);
@@ -350,15 +353,26 @@ void Player::update(float dt, const PlayerInput& in) {
     float targetStrafe = 0;  // slides only: the sidestep turns the root instead
     if (!air_) drive(dt, thr, targetStrafe, std::fabs(turnCmd) > 1e-5f, ecy, fwd, right);
     applyContacts(dt, fwd, right);
+    const bool biped = chassis_ == kBiped;
     if (space && air_ && pilot) {
         // FUN_1003c480 (space physics only, with no contact and off the ground): thrusters, (3 + 0.25 Maneuver)
         // (+0x1028) x the command (+0x1030 / +0x1040, FUN_10063a10 while airborne in space): Throttle Increase /
         // Decrease +-1 with the throttle setting added (forward mode) or taken off (reverse) along the gear's forward
         // axis, the sidestep keys +-2 sideways
-        float k = 3.f + 0.25f * float(def_.maneuverability) , sdt = std::min(dt, 0.1f);
-        float cz = in.thrust;
-        float cx = in.strafe > 0.5f ? 2.f : in.strafe < -0.5f ? -2.f : 0.f;
-        speed_ += k * cz * sdt, strafe_ += k * cx * sdt;
+        const float sdt = std::min(dt, 0.1f);
+        const float k = (3.f + 0.25f * m) * sdt;
+        const float side = in.strafe > 0.5f ? 2.f : in.strafe < -0.5f ? -2.f : 0.f;
+        if (biped) {
+            // FUN_1003c270 accelerates about the longitudinal axis at 0.2 x the turn gain.
+            // FUN_1003d390 damps that angular velocity at 5 per second.
+            rollRate_ += (0.2f * (25.f + 2.f * m) * in.roll - 5.f * rollRate_) * sdt;
+            roll_ = std::remainder(roll_ + rollRate_ * sdt, 360.f * kDeg);
+            strafe_ += k * side * std::cos(roll_);
+            vy_ -= k * side * std::sin(roll_);
+        } else {
+            strafe_ += k * side;
+        }
+        speed_ += k * in.thrust;
     }
     // jump thrust (FUN_1003af10 while +0x1070 > 0): 3.5 g up (+0x1060) and 0.2 of it forward, in the body's frame
     if (thrust_ > 0) {
@@ -410,13 +424,17 @@ void Player::update(float dt, const PlayerInput& in) {
     // vertical (FUN_1003cc30): the ground is the support the downward probes find (terrain or an object's top);
     // gravity acts all the time and the contact stops the fall. The body counts as grounded until it is more than
     // 2 m above the ground (the player's gear: 0.5 m).
-    const bool biped = chassis_ == kBiped;
     float ground = biped ? support(supportN_) : 0.f;
     const float radius = this->radius();
-    // gravity (FUN_1003d1f0, 20 m/s^2, always); in space (FUN_1003b850) there is none, only a 1 g pull along the
-    // normal of a surface the body is in contact with (+0xfe0, contacts within the bounding volume). The vehicle
-    // chassis apply it in chassisStep.
-    if (biped && (!space || pos_.y - ground <= radius)) vy_ -= kGravity * dt;
+    // FUN_1003b850 in space: the hull only pulls along its normal when the gear is within 1.1 m of it.
+    // The vehicle chassis handle their suspension in chassisStep.
+    if (biped && !space) vy_ -= kGravity * dt;
+    if (biped && space && thrust_ <= 0 && pos_.y - ground <= 1.1f) {
+        const Vec3 pull = supportN_ * (-kGravity * dt);
+        vy_ += pull.y;
+        speed_ += dot(pull, fwd);
+        strafe_ += dot(pull, right);
+    }
     // FUN_10057e90 (vtable +0x278): drag on the whole velocity, 0.5 v^2 x 20 (+0xff8), x 400 d / r while the body's
     // origin is d under the water (d at most r, the bounding radius +0x98); never more than stops the body this step.
     // Forces are divided by the mass 100 r^3 (+0xd98, FUN_10035460), so out of the water it is negligible and
@@ -442,6 +460,10 @@ void Player::update(float dt, const PlayerInput& in) {
             bool landed = air_;
             if (vy_ < 0) impact_ = std::max(impact_, -vy_);  // FUN_1003cc30: the hard-landing test (Combat::hardLanding)
             pos_.y = ground, vy_ = std::max(0.f, vy_), air_ = false;
+            if (space) {
+                rollRate_ = 0.f;
+                roll_ *= std::exp(-8.f * dt);
+            }
             if (landed) {
                 footfall();  // landing: the surface's footstep sound and dust (FUN_10067570)
             }
@@ -564,7 +586,7 @@ int Player::unitFilter() const {
 // faces up (n . Y > 0.7, DAT_10140cf0); with none it is the terrain (FUN_10095940). Only polygons crossed from their
 // front count, so a probe starting inside or under a model's floor passes up through it.
 float Player::support(Vec3& normal) {
-    float best = scene_->groundHeight(pos_.x, pos_.z);
+    float best = scene_->hasTerrain() ? scene_->groundHeight(pos_.x, pos_.z) : -std::numeric_limits<float>::infinity();
     normal = scene_->groundNormal(pos_.x, pos_.z);
     const float r = radius();
     Vec3 X = Mat4::rotY(yaw_).transformDir(Vec3(1, 0, 0)), Y(0, 1, 0);

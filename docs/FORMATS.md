@@ -1033,16 +1033,23 @@ checks the stored planes against the polygons' winding (559 models: 10 planes di
   `FUN_100d5380` (brain order 2, flags | 0x241), paths to `FUN_100d5590` (order 5, flags | 0x240) on the unit's brain
   (+0xd8c). The user's gear has a brain too: S1J's s1j_user script sends it along "user1" while cinematic mode runs
   under the camera1 fly-by; the port walks the player's gear along the path while the user has no control (cinematic
-  mode or SetUserControl(0)) and drops the order when control comes back. Dropships (class 0x55, "Plane",
-  `FUN_1002a730`) fly their path's points (S1J "dship"); the port moves them at the def's run speed (else 40 m/s).
+  mode or SetUserControl(0)). The port applies the scripted throttle and timed pauses during the move, signals event 13
+  at the end, and releases the gear when control returns. The normal view switch and camera skip remain available
+  during the flight. Dropships (class 0x55, "Plane",
+  `FUN_1002a730`) and class 0x5d craft (`FUN_1002df40`) follow 3D paths. The port uses `SetSpeed` (km/h) when set,
+  with the definition's run speed or 40 m/s as its fallback. Reaching the end queues event 13, which starts
+  the next leg on S30's maintenance craft and S37's patrols.
+- **PausePath** (`FUN_100d57e0` / `FUN_100d5820` → `FUN_100bfa20`) sets a floating-point duration in seconds at
+  +0xbc of the active path order. `FUN_100bfa40` counts it down and resumes the order when it expires.
 - **Maglev trains** (class 0x13e, `FUN_10073a00`, vtable 0x101452b8; M10 / M20): AssignPath (+0x22c,
   `FUN_10073bd0`) stores the path's points as offsets from the train's own position (relative to the path); Forward(n)
   / Backward(n) (+0x224 `FUN_10073b10` / +0x228 `FUN_10073b70`) set the direction (+0xdb8 = ±1), the point count
   (+0xdbc) and the next point; the update (`FUN_10073d10`) moves speed × dt toward it, stepping on until the count runs
-  out or the path ends. The port does the same, with SetSpeed in km/h (default 20 m/s). Elevators (class 0x60,
+  out or the path ends. The update uses `SetSpeed` in km/h and changes only the position of the model. It sets
+  brain +0xd0 bit 1 for event 13 on completion. In S35, the two door scripts set speed before `AssignPath` and
+  remove their doors on event 13. Elevators (class 0x60,
   `FUN_10073ef0`, vtable 0x10145508; S21 / S22) derive from it with the same +0x224..+0x22c slots; their update
   (`FUN_100740a0`) clamps the time step to 0.06 s before `FUN_10073d10`.
-- Class 0x5d craft (`FUN_1002df40`; S30's drones / maintenance craft) take FollowPath like dropships in the port.
 
 ## Mission sweep notes (0.26.1: every mission 30 s windowed, `--verbose-scripts`)
 - Geometry names longer than 8.3 (`pAbpg20005.m` S25 / S27, `pAmrd30005.m` H07 / H09 / S27, `pAmbo10005.m` S37,
@@ -1129,6 +1136,8 @@ no gravity term at all; while a ground contact (+0xfe0) is within 1.1 and the ti
 × the command +0x1030 / +0x1040 in the body frame, which `FUN_10063a10` sets every frame in space: +0x1040 = +1 with
 Throttle Increase, −1 with Decrease, else 0 (in space these keys leave the throttle setting +0x1b18 alone), then
 + the setting in forward mode (+0x1b1c) or − it in reverse; the sidestep axis ±2 sideways. The port's old 0.35 g is gone.
+Roll Left / Right writes −1 / +1 at +0x1058 (`FUN_10063a10`). Off the hull, `FUN_1003c270` multiplies it by 0.2
+times the turn gain (+0xf50) for longitudinal torque. `FUN_1003d390` damps longitudinal angular velocity at 5 s⁻¹.
 The space flag itself comes from the mission's briefing record (`.MSN`, the u32 after the pilot-required list): S06,
 S30, S35, S37 and T06 have it (T10 "Space Tactical" does not). The port's `--mission` now reads the same record.
 
@@ -1400,6 +1409,12 @@ unit or structure inside the radius the same damage word, delayed by distance / 
 - Targeting (`FUN_10114210`): the target +0x1d0 changes only on the keys: Target At Reticle (the object the reticle's
   ray found, +0x1ec → +0x1bc), Target Cycle / Previous Target (index +0x1d8 through the current contact list +0x1cc),
   Nearest Enemy (the enemy list +0x1c8), Target Friendly (the friendly list +0x1c4); Targeting OFF clears it.
+- The internal camera inherits the complete posed POV frame (`FUN_10083d30` and `FUN_1007d0e0`). Sniper In / Out
+  (`FUN_10116950`) doubles or halves magnification with a 16× projection cap and multiplies the mouse gain by
+  0.75 or 1.3333. Imaging System (`FUN_100937f6`) switches the internal view to the alternate green light at
+  `DAT_10185888`, with green ambient/diffuse gains of 0.5/0.2.
+- Laser hits are stored in a 32-position ring (`FUN_10117d90` → `FUN_10118c40`). Fire Artillery Strike
+  (`FUN_1010a070`) consumes the oldest hit, writes the yellow ALPHA checkpoint in slot 16, and updates its map marker.
 - Radar Zoom (`FUN_10112ef0`) increases the radar radius at +0x730 by 50 m. It wraps from 400 m to 50 m. The HUD
   displays the corresponding diameter.
 - The HUD toggle cycles three states (global `DAT_101dc338`, `FUN_10063cea`). The seven primary HUD colours come

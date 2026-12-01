@@ -458,7 +458,7 @@ void Renderer::draw(const GpuMesh* mesh, const Mat4& model, bool lit, float alph
     u.lightDir[0] = ld.x, u.lightDir[1] = ld.y, u.lightDir[2] = ld.z;
     u.lightColor[0] = fp_.lightColor.x, u.lightColor[1] = fp_.lightColor.y, u.lightColor[2] = fp_.lightColor.z;
     u.ambient[0] = fp_.ambient.x, u.ambient[1] = fp_.ambient.y, u.ambient[2] = fp_.ambient.z;
-    u.ambient[3] = lit ? 1.f : 0.f;
+    u.ambient[3] = lit || fp_.imaging ? 1.f : 0.f;
     u.eye[0] = fp_.eye.x, u.eye[1] = fp_.eye.y, u.eye[2] = fp_.eye.z;
     SDL_PushGPUVertexUniformData(cmd_, 0, &u, sizeof(u));
     SDL_GPUBufferBinding vb{mesh->vb, 0};

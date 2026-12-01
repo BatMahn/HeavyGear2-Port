@@ -5,6 +5,18 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## 0.30.3 - 2026-11-30
+
+- Restored cockpit imaging, sniper zoom up to 16×, and the single-player simulation console.
+- Reticle targeting and weapon traces now follow actual sightlines. Narrow ridges block shots and lasers. The targeting
+  laser updates the original ALPHA checkpoint.
+- Space missions preserve altitude for scripted teleports and support airborne roll. Gears can drift below zero
+  altitude in empty space.
+- Scripted aircraft use assigned speeds, resume after timed pauses, and signal path completion. This restores the
+  S1J dropship's speed, S30 and S37 patrol loops, and the movement and removal of the S35 blast doors.
+- Scripted movement honors speed, pause, and posture commands. Cutscenes ignore throttle and weapon inputs until
+  player control returns. Camera skip remains available.
+
 ## 0.30.2 - 2026-11-30
 
 - Single-player missions read the weapon definitions assigned to each hardpoint on the disc. Weapons Training now

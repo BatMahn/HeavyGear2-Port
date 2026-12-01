@@ -41,6 +41,7 @@ public:
     }
     // Pose a placed object (player / simulated units): world position, yaw (radians), animation.
     void setObjectPose(int object, const Vec3& pos, float yaw, int animSet, float frame);
+    void setObjectPosition(int object, const Vec3& pos);  // translate a scripted platform without changing its orientation
     // The same with the body tilted: pitch about its own X axis (+ raises the nose, models face -Z) and roll about its
     // Z axis, applied in the body's frame before the yaw (vehicles that sit on the ground: tanks, hovers, mounts).
     void setObjectPose(int object, const Vec3& pos, float yaw, int animSet, float frame, float pitch, float roll);

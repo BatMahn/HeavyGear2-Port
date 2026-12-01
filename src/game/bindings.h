@@ -22,7 +22,7 @@ enum class Cmd {
     // TARGETING_HUD
     WeaponFire, WeaponCycle, ReticleX, ReticleY, ChangeWeapon, PickUpWeapon, ChangeGrenade, ThrowGrenade,
     FireArtilleryStrike, TargetCycle, PreviousTarget, NearestEnemy, TargetFriendly, TargetAtReticle, LaserTargeting,
-    RadarZoom, ActiveRadarConfig, ImagingSystem, HudDisplay, HudColor, EcmEnable,
+    TargetingOff, RadarZoom, ActiveRadarConfig, ImagingSystem, HudDisplay, HudColor, EcmEnable,
     // SQUAD_NETWORK
     TacticalMap, StatsDisplay, GeneralChat, TeamChat, Taunt1, Taunt2, Taunt3, Taunt4, Taunt5, Taunt6, Taunt7, Taunt8,
     CommandGroup, SquadFireAtWill, SquadRegroup, SquadHoldGround, SquadDefendMyTarget, SquadAttackMyTarget,

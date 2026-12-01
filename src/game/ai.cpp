@@ -121,7 +121,7 @@ void AiSystem::sleep(int o, bool on) {
     if (Unit* u = find(o)) u->asleep = on;
 }
 void AiSystem::gotoPoint(int o, const Vec3& p) {
-    if (Unit* u = find(o)) u->path = {p}, u->pathIdx = 0, u->asleep = false, u->pathPaused = false, u->braked = false;
+    if (Unit* u = find(o)) u->path = {p}, u->pathIdx = 0, u->asleep = false, u->pathPause = 0.f, u->braked = false;
 }
 bool AiSystem::followPath(int o, const std::string& name) {
     const MissionPath* p = scene_->mission().path(name);
@@ -133,7 +133,7 @@ bool AiSystem::followPath(int o, const std::string& name) {
     u->route = u->path, u->routeIdx = -1, u->hop = false;
     u->pathIdx = 0;
     u->asleep = false;
-    u->pathPaused = false;
+    u->pathPause = 0.f;
     return true;
 }
 bool AiSystem::assignPath(int o, const std::string& name) {
@@ -184,7 +184,7 @@ void AiSystem::command(int o, const std::string& c, float a, float b, float cc, 
         u->body.setSkates(m == 3);
     } else if (c == "forward") u->drive = a != 0 ? 1 : 0;
     else if (c == "backward") u->drive = a != 0 ? -1 : 0;
-    else if (c == "pausePath") u->pathPaused = a != 0;
+    else if (c == "pausePath" && u->pathIdx < u->path.size()) u->pathPause = std::max(0.f, a);
     else if (c == "freeRange") u->freeRange = b != 0, u->freeRadius = b != 0 ? std::max(0.f, a) : u->freeRadius;  // FUN_100d80e0
     else if (c == "combatTactic") u->combatTactic = lowerCopy(s);
     else if (c == "nonCombatTactic") u->nonCombatTactic = lowerCopy(s), u->asleep = false;
@@ -267,7 +267,7 @@ void AiSystem::nearMiss(int o, int shooter) {
 bool AiSystem::teleport(int o, const Vec3& p) {
     Unit* u = find(o);
     if (!u) return false;
-    u->body.teleport(Vec3(p.x, scene_->groundHeight(p.x, p.z), p.z));
+    u->body.teleport(scene_->hasTerrain() ? Vec3(p.x, scene_->groundHeight(p.x, p.z), p.z) : p);
     return true;
 }
 bool AiSystem::face(int o, const Vec3& p) {
@@ -1388,7 +1388,8 @@ void AiSystem::update(float dt) {
             if (u.drive != 0) {  // Forward / Backward
                 in.throttle = float(u.drive);
             } else if (u.mobile && !u.path.empty() && u.pathIdx < u.path.size()) {  // follow waypoints
-                if (!u.pathPaused) {
+                u.pathPause = std::max(0.f, u.pathPause - dt);
+                if (u.pathPause == 0.f) {
                     // advance past waypoints that are reached, passed, or farther than the one after them
                     while (u.pathIdx + 1 < u.path.size()) {
                         Vec3 a0 = flat(u.path[u.pathIdx]), a1 = flat(u.path[u.pathIdx + 1]), p = flat(me);

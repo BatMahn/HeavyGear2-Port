@@ -20,6 +20,7 @@ struct PlayerInput {
     // space only (+0x1040, FUN_10063a10): Increase / Decrease Throttle give +1 / -1 (0 with neither), plus the
     // throttle setting in forward mode or minus it in reverse; the thrusters use it off the ground (FUN_1003c480)
     float thrust = 0;
+    float roll = 0;      // space only (+0x1058): -1 left, +1 right
     // edge-triggered: Crouch (ECY 6), Stand Up (7), Jump (8), Jump Jets (9), Wheels (skates, 4)
     bool down = false, up = false, jump = false, jumpJets = false, toggleSkates = false;
 };
@@ -67,7 +68,7 @@ public:
     // Units this body's parts were pushed into since the last call (FUN_100a63d0's part loop between two dynamic
     // proxies: the pair's ramming damage, Combat::ram).
     std::vector<int> takeRams() { std::vector<int> r; r.swap(rams_); return r; }
-    float pitch() const { return pitch_; }  // body tilt (radians; + nose up / + right side up), vehicles only
+    float pitch() const { return pitch_; }  // body tilt in radians
     float roll() const { return roll_; }
     float twist = 0;                  // torso twist (radians) applied to frm-tst
     bool forwardLocked() const { return lockForward_; }

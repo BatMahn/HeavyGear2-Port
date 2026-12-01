@@ -1083,13 +1083,7 @@ bool Scene::objectHidden(int object) const {
 }
 
 float Scene::terrainRay(const Vec3& a, const Vec3& b) const {
-    const int steps = 16;
-    for (int k = 1; k <= steps; k++) {
-        float t = float(k) / steps;
-        Vec3 p = a + (b - a) * t;
-        if (p.y < groundHeight(p.x, p.z)) return t;
-    }
-    return 2.f;
+    return hasTerrain_ ? terrain_.trace(a, b) : 2.f;
 }
 
 
@@ -1172,6 +1166,21 @@ void Scene::setObjectPose(int object, const Vec3& pos, float yaw, int animSet, f
                 if (!i.mover) i.mover = true, movers_.push_back(int(&i - instances_.data()));
             }
         }
+}
+
+void Scene::setObjectPosition(int object, const Vec3& pos) {
+    for (auto& i : instances_) {
+        if (i.object != object) continue;
+        i.world.m[3][0] = pos.x;
+        i.world.m[3][1] = pos.y;
+        i.world.m[3][2] = pos.z;
+        i.inv = affineInverse(i.world);
+        i.poseDirty = true;
+        if (i.coll) {
+            instanceBox(i, i.wlo, i.whi);
+            if (!i.mover) i.mover = true, movers_.push_back(int(&i - instances_.data()));
+        }
+    }
 }
 
 bool Scene::frameRest(int object, const std::string& frame, Vec3& origin, Vec3& lo, Vec3& hi) const {

@@ -440,6 +440,11 @@ CellTri cellTriangle(const TerrainTile& t, int ix, int iz, float fx, float fz) {
     }
     return r;
 }
+
+float triangleHeight(const CellTri& c, float x, float z) {
+    const Vec3 n = Terrain::triNormal(c.x, c.z, c.h, 1.f);
+    return c.h[0] - (n.x * (x - c.x[0]) + n.z * (z - c.z[0])) / n.y;
+}
 }  // namespace
 
 bool Terrain::mainDiagonal(const TerrainTile& t, int ix, int iz) {
@@ -456,9 +461,71 @@ float Terrain::sample(float x, float z) const {
     int ix = std::min(t.dim - 2, int(lx)), iz = std::min(t.dim - 2, int(lz));
     float fx = lx - ix, fz = lz - iz;
     // follow the drawn triangle, so what stands on the ground meets the surface that's drawn
-    CellTri c = cellTriangle(t, ix, iz, fx, fz);
-    Vec3 n = triNormal(c.x, c.z, c.h, 1.f);
-    return c.h[0] - (n.x * (fx - c.x[0]) + n.z * (fz - c.z[0])) / n.y;
+    return triangleHeight(cellTriangle(t, ix, iz, fx, fz), fx, fz);
+}
+
+float Terrain::trace(const Vec3& from, const Vec3& to) const {
+    constexpr double extent = 4096.0;
+    constexpr double bias = 1e-7;
+    constexpr float miss = 2.f;
+    if (tiles.size() != 128 * 128) return miss;
+    const double dx = double(to.x) - from.x, dz = double(to.z) - from.z, dy = double(to.y) - from.y;
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return miss;
+    double begin = 0, end = 1;
+    auto clipAxis = [&](double origin, double delta) {
+        if (delta == 0.0) return origin >= 0 && origin <= extent;
+        double near = -origin / delta, far = (extent - origin) / delta;
+        if (near > far) std::swap(near, far);
+        begin = std::max(begin, near);
+        end = std::min(end, far);
+        return begin <= end;
+    };
+    if (!clipAxis(from.x, dx) || !clipAxis(from.z, dz)) return miss;
+    auto cellCoord = [&](double origin, double delta, double t) {
+        const double offset = delta == 0.0 ? 0.0 : std::copysign(bias, delta);
+        return std::clamp(origin + delta * t + offset, 0.0, extent - bias);
+    };
+    auto exitFrom = [&](double origin, double delta, double low, double high) {
+        if (delta == 0.0) return end;
+        return ((delta > 0.0 ? high : low) - origin) / delta;
+    };
+    for (double t = begin; t <= end;) {
+        const double x = cellCoord(from.x, dx, t), z = cellCoord(from.z, dz, t);
+        const int tx = int(x) / 32, tz = int(z) / 32;
+        const TerrainTile& tile = tiles[size_t(tx) * 128 + tz];
+        const double step = tile.step;
+        const int ix = std::clamp(int((x - tile.x0) / step), 0, tile.dim - 2);
+        const int iz = std::clamp(int((z - tile.z0) / step), 0, tile.dim - 2);
+        const double left = tile.x0 + ix * step, top = tile.z0 + iz * step;
+        const double next = std::min({end, exitFrom(from.x, dx, left, left + step), exitFrom(from.z, dz, top, top + step)});
+        if (next < t) return miss;
+
+        auto xAt = [&](double at) { return (from.x + dx * at - left) / step; };
+        auto zAt = [&](double at) { return (from.z + dz * at - top) / step; };
+        const bool diagonal = mainDiagonal(tile, ix, iz);
+        auto side = [&](double at) { return diagonal ? xAt(at) - zAt(at) : xAt(at) + zAt(at) - 1.0; };
+        const double first = side(t), last = side(next);
+        // A straight segment is linear against a single triangle plane. Split it once if it crosses the diagonal.
+        const double split = (first < 0 && last > 0) || (first > 0 && last < 0)
+            ? t + (next - t) * first / (first - last) : next;
+        auto testPlane = [&](double lo, double hi) {
+            const double mid = (lo + hi) * 0.5;
+            const CellTri tri = cellTriangle(tile, ix, iz, float(xAt(mid)), float(zAt(mid)));
+            auto clearance = [&](double at) {
+                return from.y + dy * at - triangleHeight(tri, float(xAt(at)), float(zAt(at)));
+            };
+            const double y0 = clearance(lo), y1 = clearance(hi);
+            if (y0 < 0) return float(lo);
+            if (y1 < 0 || (y1 == 0 && y0 > 0)) return float(lo + (hi - lo) * y0 / (y0 - y1));
+            return miss;
+        };
+        if (const float hit = testPlane(t, split); hit <= 1.f) return hit;
+        if (split < next)
+            if (const float hit = testPlane(split, next); hit <= 1.f) return hit;
+        if (next >= end || next <= t) break;
+        t = next;
+    }
+    return miss;
 }
 
 Vec3 Terrain::triNormal(const float* xs, const float* zs, const float* hs, float step) {

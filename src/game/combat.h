@@ -140,6 +140,7 @@ public:
     bool hasMelee(int shooter) const;
     float health(int object) const;  // 0..1, 1 for objects without hit points
     bool alive(int object) const { return health(object) > 0; }
+    bool damageable(int object) const { return units_.count(object) || structure_.count(object); }
     void setInvincible(int object, bool on) { if (units_.count(object)) units_[object].invincible = on; }
     // Network play: another machine owns this unit's armour; hits here only show (it takes damage over there).
     void setRemote(int object, bool on) { if (units_.count(object)) units_[object].remote = on; }

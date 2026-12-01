@@ -604,8 +604,9 @@ void ScriptSystem::bindBuiltins() {
     V::bind("SetStandingMode", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitName(vm, t, 8), "standingMode", float(argI(t, 4))); });
     V::bind("Forward", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(vm.owner(), "forward", float(argI(t, 4))); });
     V::bind("Backward", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(vm.owner(), "backward", float(argI(t, 4))); });
-    V::bind("PausePath", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitRef(vm, argI(t, 8)), "pausePath", float(argI(t, 4))); });
-    V::bind("PausePath", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitName(vm, t, 8), "pausePath", float(argI(t, 4))); });
+    // FUN_100d57e0 / FUN_100d5820 pass a duration to the active path order (FUN_100bfa20).
+    V::bind("PausePath", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitRef(vm, argI(t, 8)), "pausePath", argF(t, 4)); });
+    V::bind("PausePath", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitName(vm, t, 8), "pausePath", argF(t, 4)); });
     V::bind("SetCombatTactic", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(vm.owner(), "combatTactic", 0, 0, 0, 0, vm.strings().get(argI(t, 4))); });
     V::bind("SetNonCombatTactic", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(vm.owner(), "nonCombatTactic", 0, 0, 0, 0, vm.strings().get(argI(t, 4))); });
     V::bind("SetGeneralTactic", 0, [=](V& vm, const uint8_t* t, ScriptValue&) {
