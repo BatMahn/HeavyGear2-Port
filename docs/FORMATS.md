@@ -46,7 +46,9 @@ Keyword ids come from the `{char*, id}` tables at 0x1015b098 etc. (see `re/out/k
 ### ANN mission (`FUN_1008dba0`)
 `u32 crc; u32 size;` then 6×u32 (unused, off1, off2, unused, off3, extra_size), C string, u32 n1, n1 × {u32 size; block},
 u32 n2, n2 × {u32 size; definition block}, then top-level token loop until 0:
-- `0x18` Mission_Description: STR name, STR text file, 0x41 bytes, u32, u32.
+- `0x18` Mission_Description: STR name, STR text file, 0x41 bytes, u32 mode flags, u32. The original shell's
+  `FUN_101ad223` enumerates `.ANN` files and sorts arenas into mode lists based on the flag word. Bits 0, 2, 3,
+  4 and 5 indicate Deathmatch, Duelist, Strategic, Steal the Beacon and Capture the Flag respectively.
 - `0x1c` World_Status block: 0x1d Fog_Min F32, 0x1e Fog_Max F32, 0x1f Fog_Intensity F32, 0x20-0x23 fog RGBA U32, 0x24 Clipping U32, 0x25..0x29 light F32, 0x2a-0x2c light RGB U32.
 - `0x31` Water_File block: 0x2d level F32, 0x2e alpha U32, 0x2f tidal F32, 0x30 anim F32, 0x44 texture STR.
 - `0x32` Sky_File block: 0x44 texture STR, 0x45 geometry STR.
@@ -698,8 +700,71 @@ every client packet to the other clients with the sender id filled in. Types: 1 
 second while in the lobby), 2 WELCOME `{u8 id}`, 3 LOBBY `{arena, i32 frag limit, i32 time limit, u32 seed, u8 n,
 n × {u8 id, name, gear, i32 kills, i32 deaths}}` (host, twice a second), 4 START (the lobby payload), 5 STATE
 `{u32 seq, vec3 pos, f32 yaw, twist, speed, turn, strafe, u8 run, posture, skates, airborne, alive, f32 armour}`
-(20 Hz), 6 FIRE `{vec3 muzzle, vec3 aim}`, 7 DEATH `{i32 killer}`, 8 LEAVE, 9 END, 10 PING. Strings are `u8 length` +
-bytes; a gear is `{i32 chassis, i32 armour, i32 fire control, u8 n, n × {u8 hardpoint, u16 weapon}}`.
+(20 Hz), 6 FIRE `{vec3 muzzle, vec3 aim, optional u16 weapon, optional u8 target player}`, 7 DEATH `{i32 killer}`,
+8 LEAVE, 9 END, 10 PING.
+Strings are `u8 length` followed by bytes. A gear is `{i32 chassis, i32 armour, i32 fire control, u8 n,
+n × {u8 hardpoint, u16 weapon}}`. Weapon IDs index `MstrWpns.bin`, with `65535` reserved for bare hands. A FIRE packet without an ID uses the legacy
+selected weapon on the receiving machine. A locked missile may include its target's player ID after the weapon ID.
+
+The host repeats START until it receives match traffic from each guest, and repeats END during the result screen.
+Match limits and the result screen use elapsed time. The host retains the final roster and scores after END.
+An optional `u8` after a HELLO's gear advertises support for Duelist, Steal the Beacon, Capture the Flag,
+and Strategic in bits 0, 2, 3, and 4. Bit 5 indicates a team preference byte at the end (`255` automatic,
+`0` or `1` for the preferred team). When bit 5 is set, bit 7 indicates four `i32` values before the preference
+for sensors, maneuverability, perks and flaws. An extended LOBBY or START appends its rule as `u8`
+after the roster (`0` Deathmatch, `1` death, `2` first critical, `3` time limit, `4` Beacon, `5` CTF, `6` Strategic), then an optional `u8` count
+and `{u8 player ID, four i32 system values}` for each gear with system data. STATE can append `{u8 duel
+defeat, u32 shots, u32 hits, f32 pitch, f32 roll, u8 sensors}`. Sensor state holds active radar in bit 0, ECM
+in bit 1, and the disabled sensor channels in bits 2 through 6. END can append the winner's ID, `255` for a
+draw, or `254` to rank by frags.
+Current FIRE packets include the weapon, target (`255` for none) and a nonzero `u32` shot number. STATE can
+append a `u8` count followed by up to eight recent `{vec3 muzzle, vec3 aim, u16 weapon, u8 target, u32 shot}`
+records. These copies cover the preceding 150 ms. Receivers track a 64-shot window per pilot to recover
+out-of-order shots and replay each shot once. Earlier builds ignore the added fields.
+For First Critical the original `FUN_10063460` ends the duel on a hostile hit with mask `0x60000000` (medium or
+heavy). It checks those severity bits before applying individual system effects.
+An optional WELCOME byte advertises reliable scores in bit 1. Those guests append a `u32` report number to DEATH
+and retry until the host acknowledges it. Host PING and END carry a scoreboard `{u32 revision, u8 n,
+n × {u8 id, i32 kills, i32 deaths, u32 acknowledged death report}}` during and after the match. It also acts
+as the authoritative roster during play. Earlier builds read the original fields and still play Deathmatch.
+
+Beacon and CTF append an `i32` winning score after the lobby's system records, even when the system count is
+zero. CTF appends `i32` capture limit and `u8` friendly fire. Strategic writes `i32` lives limit and `u8`
+friendly fire after the system records. Team modes append one team index per roster entry, in roster order.
+The host honors team choices, balances players who chose automatic assignment, and preserves the START teams
+for the duration of the match. The END winner in team modes is the team index (`0` or `1`). Type 13 CHAT
+carries `{u8 team-only, text}` in the lobby and the match. The host forwards it to the audience using the sending player's roster ID.
+LOBBY and START append an optional `u8` capacity and optional game name after the mode and team data.
+LAN offers include the lobby's current capacity and use the game name when set. Type 14 REJECT carries a
+`u8` reason to unassigned guests (`0` for full, `1` for a match in progress).
+
+Each Beacon/CTF score entry also carries `i32` objective points. After the score entries the host sends one
+flag (Beacon) or two (CTF), each `{u8 carrier ID (255 when free), vec3 position, u8 active}`. CTF adds `{i32
+points, i32 captures}` per team. Strategic appends `u8` destroyed building count and that many `u16` mission
+object indices. The flag or building state is sent with every score update and the final result.
+WELCOME bit 6 advertises the score packet's final `{u32 shots, u32 hits}` records, in roster order.
+
+The disc's flag objects use class `0x62` (`FUN_10059ce0`). Steal the Beacon gives one point per five seconds
+of holding (`FUN_10059e10`) and five or ten for killing while holding or killing the holder (`0x10052b2e`).
+Pickup compares the pilot's position to the flag within its bounding radius plus one metre (`0x1005586a`).
+CTF awards 75 for bringing the enemy flag home and 25 for returning a dropped friendly flag
+(`0x1005a1b0` and `0x10059fb1`). `FUN_1005ad90` checks that the capturing team's own flag is home. Picking up
+a dropped friendly flag drops the enemy flag currently being carried (`0x10055987`). `FUN_10055d40` puts a
+dropped flag at terrain height, and damaging terrain returns it after one minute (`0x1005a380`).
+
+Strategic ammo dumps (`0x49`) and repair bays (`0x4a`) serve a friendly pilot within three metres of HP1,
+using horizontal Chebyshev distance (`FUN_100744d0` / `FUN_10074610`). The dump restores five rounds per
+weapon every 0.2 s (`FUN_10074780`). The bay repairs weapons and steps through damaged stats every 0.5 s
+(`FUN_10074880`). `FUN_10074580` doubles the service rate if the gear has perk bit 8.
+
+LAN discovery uses UDP 47250. Type 11 DISCOVER carries a `u32` query ID. A waiting host responds with type 12
+OFFER `{u32 query ID, name, arena, u8 players, u8 capacity, u8 mode}`. The browser uses the response's address and
+expires old offers after 3.5 seconds.
+
+Multiplayer uses the mission's authored spawn objects (`FUN_10093d10`, called by the network controller at
+`0x10105bb8` with team 0 for all points). The port assigns team modes to their authored team-specific points,
+distributes the starting points from the host's seed, and skips
+occupied spots on respawn. Arenas with too few safe points also use positions around the mission start.
 
 ## Perks and flaws in the simulation (0.15)
 The gear object keeps the definition's Stats: +0xbe4 sensors, +0xbe8 fire control, +0xbec armour × 10, +0xbf4
@@ -1042,14 +1107,17 @@ checks the stored planes against the polygons' winding (559 models: 10 planes di
 - **PausePath** (`FUN_100d57e0` / `FUN_100d5820` → `FUN_100bfa20`) sets a floating-point duration in seconds at
   +0xbc of the active path order. `FUN_100bfa40` counts it down and resumes the order when it expires.
 - **Maglev trains** (class 0x13e, `FUN_10073a00`, vtable 0x101452b8; M10 / M20): AssignPath (+0x22c,
-  `FUN_10073bd0`) stores the path's points as offsets from the train's own position (relative to the path); Forward(n)
+  `FUN_10073bd0`) uses the path nodes from `FUN_1007b530` as offsets from the train's own position. A node is
+  kept when any axis differs by more than 0.05 m from the preceding node. Forward(n)
   / Backward(n) (+0x224 `FUN_10073b10` / +0x228 `FUN_10073b70`) set the direction (+0xdb8 = ±1), the point count
   (+0xdbc) and the next point; the update (`FUN_10073d10`) moves speed × dt toward it, stepping on until the count runs
   out or the path ends. The update uses `SetSpeed` in km/h and changes only the position of the model. It sets
   brain +0xd0 bit 1 for event 13 on completion. In S35, the two door scripts set speed before `AssignPath` and
   remove their doors on event 13. Elevators (class 0x60,
   `FUN_10073ef0`, vtable 0x10145508; S21 / S22) derive from it with the same +0x224..+0x22c slots; their update
-  (`FUN_100740a0`) clamps the time step to 0.06 s before `FUN_10073d10`.
+  (`FUN_100740a0`) clamps the time step to 0.06 s before `FUN_10073d10`. The elevator records riders with
+  `FUN_10074230` and translates their positions by the deck's movement with `FUN_10074150`. Bipeds in the port
+  follow that movement while their ground contact is on the deck.
 
 ## Mission sweep notes (0.26.1: every mission 30 s windowed, `--verbose-scripts`)
 - Geometry names longer than 8.3 (`pAbpg20005.m` S25 / S27, `pAmrd30005.m` H07 / H09 / S27, `pAmbo10005.m` S37,
@@ -1063,8 +1131,10 @@ checks the stored planes against the polygons' winding (559 models: 10 planes di
   data has no such paths either (`FUN_1008c960` finds nothing and the order is skipped).
 - `redbkNNN.wav` cues (TriggerSound in many scripts; Sounds.lst marks them "#CD audio track N") have no files: CD audio.
 - FLARE_LAR (Flash_Effect 5) is missing from every particle folder.
-- S27_GATE1 assigns "gatepth1", which S27 doesn't have (data). Still unsimulated: S22's bldg1frm on a class 0x53 frame
-  object and the fountain-spawned VTOL (vtol1path), which AssignPath but aren't units the port moves.
+- S27_GATE1 assigns "gatepth1", which S27 doesn't have. S22's class 0x53 Frames and fountain-spawned VTOLs
+  retain their authored altitude. The VTOL scripts call `AssignPath`, `SetGeneralTactic("PathFollow1")` and
+  `AutoPilot`. The aircraft patrol selects the nearest authored node and continues to adjacent nodes as in
+  `FUN_100ae440`.
 
 ## Gear locomotion, pilot input and criticals (0.27.x physics audit)
 Gear class vtable 0x101434a0. All of this replaces earlier port estimates in `player.cpp` / `combat.cpp`.

@@ -34,7 +34,8 @@ struct MissionDef {
 struct MissionPath {
     std::string name;
     float anchor[3] = {0, 0, 0};
-    std::vector<std::array<float, 3>> points;  // world-space waypoints (anchor + control points, beziers sampled)
+    std::vector<std::array<float, 3>> points;  // world-space path with Bézier segments sampled
+    std::vector<std::array<float, 3>> waypoints;  // world-space nodes used by rail commands
 };
 
 // FountainSystem (0x12a): unit generators. Templates name a definition + object type (+ script); each fountain
@@ -65,8 +66,10 @@ struct Surface {
 };
 
 struct Mission {
+    enum Mode : uint32_t { Deathmatch = 1, Duelist = 4, Strategic = 8, Beacon = 16, CaptureFlag = 32 };
     Bytes raw;
     std::string title, textFile, terrain, skyTexture, skyModel, waterTexture, msgFile;
+    uint32_t multiplayerModes = 0;
     float fogMin = 0, fogMax = 0, fogIntensity = 0;
     uint8_t fog[4] = {0, 0, 0, 0};
     int clipping = 0;

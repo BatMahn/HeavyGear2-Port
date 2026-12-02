@@ -235,6 +235,16 @@ std::string FileSystem::findLoose(const std::string& relPath) const {
     return "";
 }
 
+std::vector<std::string> FileSystem::looseFiles(const std::string& directory, const std::string& ext) const {
+    const std::string prefix = lower(directory) + '/';
+    std::vector<std::string> names;
+    for (const auto& [path, full] : files_)
+        if (path.rfind(prefix, 0) == 0 && path.find('/', prefix.size()) == std::string::npos && extension(path) == ext)
+            names.push_back(path);
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
 bool FileSystem::exists(const std::string& name) const {
     return sim_.has(basename(name)) || shell_.has(basename(name)) || !findLoose(name).empty();
 }

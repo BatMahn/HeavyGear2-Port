@@ -10,7 +10,7 @@ installation needed).
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
-## Status (v0.30.3)
+## Status (v0.31.0)
 
 The game now starts in the original shell, drawn from the game's own layouts and artwork:
 
@@ -107,13 +107,16 @@ The game now starts in the original shell, drawn from the game's own layouts and
 - **0.23**: MOVETO's request flags decoded (gears wade anywhere; path nodes sit on the water surface); Life Support
   confirmed to have no effect in the original simulation (it only counts toward the threat value). The Windows build
   was cross-compiled again and runs a D01 skirmish under Wine.
-- **Multiplayer**: free-for-all matches on the instant-action arenas over LAN or the internet, with the port's own
-  UDP protocol (the original's ANet / DirectPlay sessions can't be reached any more). Main menu → Multiplayer: one
-  player hosts (UDP port 47250; forward it for internet play), the others join by address; each brings the gear set
-  up on that screen (Modify Gear). Frag and time limits, respawns, a frag table in the HUD. From the command line:
-  `hg2 --host 2 --mission D01` and `hg2 --join <address> --gear "Black Mamba"`. Every machine needs the same game
-  data. Each player's own machine decides their armour (it sees the other players' shots), so a laggy link means
-  dodging on your screen counts.
+- **Multiplayer** supports Deathmatch, Duelist, Steal the Beacon, Capture the Flag, and Strategic over the port's
+  UDP protocol. From the Multiplayer screen, one pilot hosts on UDP port 47250. Other pilots use **Find LAN Games**
+  or join by address. The host can name the game and set its player limit. The lobby lists the disc arenas
+  available for the chosen mode. Players choose their own loadouts in **Modify Gear** and can chat in the lobby
+  and during a match. Duelist supports Death, First Critical, and Time Limit
+  for two pilots. Team modes offer automatic or manual assignments, team chat, and friendly fire. Strategic bases control
+  resupply, repair, turret activity, tactical map access, and respawns. Use the same game data on both ends.
+  From the command line, use `hg2 --host 2 --mission D01` and `hg2 --join <address> --gear "Black Mamba"`.
+  The host can select `--duel death`, `--duel critical`, `--duel time`, `--beacon`, `--ctf`, or `--strategic`.
+  Each pilot's machine simulates damage to its own gear. The host keeps score and decides match outcomes.
 
 Engine fixes that came with the campaign: the script VM evaluated non-commutative operators (`-`, `/`, `<`, `>`, …)
 with their operands swapped, which flipped countdowns and checks such as `UserAlive() > 0`; teams now start relaxed
@@ -372,26 +375,27 @@ to rebind any control that your hardware reports differently.
 |---|---|
 | Forward / back, turn | pad `8` `2` `4` `6` (held: full forward; turning alone drives at a crawl) |
 | Sidestep | pad `7` / `9` |
-| Roll while airborne in space | pad `1` / `3` in single-player |
+| Roll while airborne in space | pad `1` / `3` |
 | Throttle setting | `[` 1/3, `]` 2/3, `\` full, pad `+` / `-` up / down, `=` full stop, `Backspace` reverse |
 | Crouch (stand → kneel → prone) / stand up | pad `/` / pad `*` |
 | Jump, jump jets (gears with the perk) | pad `Enter` (or `Space`), pad `.` |
 | SMS skates on/off (when stopped) | pad `0` (`Ins`) |
 | Aim (the reticle, 30° left/right, 20° up/down), centre it | mouse, pad `5` |
 | Fire, next weapon | left mouse button, right mouse button (`1`–`8` select a weapon) |
-| Change hand weapon, pick up or drop weapon | Right Shift, `/` in single-player |
-| Select grenade, throw grenade | `B`, `G` in single-player |
+| Change hand weapon, pick up or drop weapon | Right Shift, `/` for pickup or drop in single-player |
+| Select grenade, throw grenade | `B`, `G` |
 | Aim targeting laser, update the ALPHA nav point | Hold `L`, then press `S` in single-player |
 | Target under the reticle, next / previous, nearest enemy, nearest friendly | `R`, `T` / `Y`, `E`, `F` |
 | Sensors active / passive, ECM on | `A`, `Ctrl`+`E` |
 | Internal / external view | `Ctrl`+`C` |
 | Rotate / tilt external camera, zoom | arrow keys, `Home` / `End` or mouse wheel |
-| Cockpit imaging, sniper zoom in / out (Sniper Systems) | `I`, `Home` / `End` in single-player |
+| Cockpit imaging, sniper zoom in / out (Sniper Systems) | `I`, `Home` / `End` |
 | Next nav point | `N` |
 | Tactical map, mission objectives, quick squad orders | `Tab`, `O`, `C` in single-player |
 | Squad commands | `Ctrl`+`T` attack my target, `Ctrl`+`D` defend my target, `Ctrl`+`S` hold ground, `Ctrl`+`R` regroup, `Ctrl`+`A` fire at will, `Ctrl`+`G` go to nav point |
-| Radar zoom | `Z` in single-player |
-| HUD display mode, HUD colour | `Ctrl`+`H`, `Alt`+`H` in single-player |
+| Radar zoom | `Z` |
+| HUD display mode, HUD colour | `Ctrl`+`H`, `Alt`+`H` |
+| Multiplayer scoreboard, public chat, team chat | `F1`, `F2`, `F3` |
 | Skip camera flight | `Space` (or pad `Enter`) |
 | Music on/off, toggle 4× sniper zoom | `M`, `V` |
 | Simulation console | Backtick in single-player |

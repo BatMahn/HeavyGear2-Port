@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace hg2 {
@@ -193,6 +194,18 @@ bool parsePath(Reader& r, MissionPath& p) {
         }
     }
 done:
+    // FUN_1007b530 builds a separate waypoint list for AssignPath on rails. It keeps the first node and each
+    // subsequent node with an axis more than 0.05 m from its predecessor (FUN_100b5ce0).
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& node = nodes[i];
+        if (i == 0) {
+            p.waypoints.push_back(node);
+            continue;
+        }
+        const auto& prev = nodes[i - 1];
+        if (std::max({std::abs(node[0] - prev[0]), std::abs(node[1] - prev[1]), std::abs(node[2] - prev[2])}) > 0.05f)
+            p.waypoints.push_back(node);
+    }
     // Segments come as (start node, end node, curve): node pairs 2k / 2k+1 belong to segment k.
     auto add = [&](const std::array<float, 3>& q) {
         if (p.points.empty() || q != p.points.back()) p.points.push_back(q);
@@ -369,7 +382,7 @@ bool loadMission(const Bytes& data, Mission& m, std::string* err) {
                 m.title = r.str();
                 m.textFile = r.str();
                 r.skip(0x41);
-                r.u32();
+                m.multiplayerModes = r.u32();  // shell.dll FUN_101ad223 builds the five multiplayer terrain lists
                 r.u32();
                 break;
             case 0x1c: parseWorldStatus(openBlock(r), m); break;

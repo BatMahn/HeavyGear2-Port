@@ -4,6 +4,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -20,6 +21,7 @@ using namespace hg2;
 static void usage() {
     printf("usage: hg2 [--data <dir>] [--mission S01] [--music <dir>] [--window WxH] [--fullscreen] [--no-movies]\n"
            "       [--host <players> | --join <address>] [--name <name>] [--gear <chassis>]   network match\n"
+           "       [--duel death|critical|time | --beacon | --ctf | --strategic] [--match-seconds <seconds>]\n"
            "  <dir> is your Heavy Gear II folder (the one with simpack.prj and hg2sim.dll), or the CD's\n"
            "  Setup\\data folder. The HG2_DATA environment variable works too; without either, the folder\n"
            "  next to the program (or a 'data' folder there) is used.\n"
@@ -52,6 +54,8 @@ int main(int argc, char** argv) {
     int squadTest = 0, wavesTest = 0;
     bool forceFull = false, noMovies = false;
     int mpHost = 0;
+    int mpSeconds = -1;
+    NetGame::Mode mpMode = NetGame::Mode::Deathmatch;
     std::string mpJoin, mpName = "Player", mpChassis = "Jaguar";
     if (const char* e = SDL_getenv("HG2_DATA")) app.data = e;
     for (int i = 1; i < argc; i++) {
@@ -78,7 +82,24 @@ int main(int argc, char** argv) {
         else if (a == "--join") mpJoin = next();
         else if (a == "--name") mpName = next();
         else if (a == "--gear") mpChassis = next();
-        else if (a == "--input") {
+        else if (a == "--beacon") mpMode = NetGame::Mode::Beacon;
+        else if (a == "--ctf") mpMode = NetGame::Mode::CaptureFlag;
+        else if (a == "--strategic") mpMode = NetGame::Mode::Strategic;
+        else if (a == "--duel") {
+            const std::string condition = next();
+            if (condition == "death") mpMode = NetGame::Mode::DuelDeath;
+            else if (condition == "critical") mpMode = NetGame::Mode::DuelCritical;
+            else if (condition == "time") mpMode = NetGame::Mode::DuelTimed;
+            else { fprintf(stderr, "Unknown duel condition: %s\n", condition.c_str()); return 1; }
+        } else if (a == "--match-seconds") {
+            const std::string value = next();
+            const char* end = value.data() + value.size();
+            auto parsed = std::from_chars(value.data(), end, mpSeconds);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || mpSeconds < 1 || mpSeconds > 3600) {
+                fprintf(stderr, "Match length must be between 1 and 3600 seconds.\n");
+                return 1;
+            }
+        } else if (a == "--input") {
             std::string list = next();
             for (size_t q = 0; q < list.size();) {
                 size_t e = list.find(',', q);
@@ -97,6 +118,15 @@ int main(int argc, char** argv) {
             usage();
             return a == "--help" || a == "-h" ? 0 : 1;
         }
+    }
+    if (mpHost > NetGame::kMaxPlayers) {
+        fprintf(stderr, "A lobby supports up to %d players.\n", NetGame::kMaxPlayers);
+        return 1;
+    }
+    if ((NetGame::isDuel(mpMode) && mpHost != 2) || ((NetGame::hasFlags(mpMode) || NetGame::hasTeams(mpMode)) && mpHost < 2) ||
+        (mpSeconds >= 0 && mpHost == 0)) {
+        fprintf(stderr, "A duel requires --host 2. Flag and team modes require at least two pilots. Match length is set by the host.\n");
+        return 1;
     }
     if (const char* pref = SDL_GetPrefPath("BatMahn", "HG2Port")) {
         app.prefDir = pref;
@@ -223,11 +253,24 @@ int main(int argc, char** argv) {
                 for (auto& w : rec.weapons)
                     if (int idx = gd.weaponIndex(w.wpn); idx >= 0) gear.weapons.push_back({w.slot, idx});
                 gear.armor = rec.armor, gear.fireControl = rec.fireControl;
+                gear.hasSystems = true, gear.sensors = rec.sensors, gear.maneuver = rec.maneuver;
+                gear.perks = rec.perks, gear.flaws = rec.flaws;
                 break;
             }
         NetGame net;
         bool ok = mpHost > 0 ? net.host(mpName, gear) : net.join(mpJoin, mpName, gear);
         if (!missionName.empty()) net.arena = missionName;
+        if (net.isHost()) {
+            net.mode = mpMode;
+            if (missionName.empty() && mpMode == NetGame::Mode::Beacon) net.arena = "D05";
+            if (mpMode == NetGame::Mode::CaptureFlag) {
+                if (missionName.empty()) net.arena = "M02";
+                net.beaconLimit = 100;
+            }
+            if (missionName.empty() && mpMode == NetGame::Mode::Strategic) net.arena = "M02";
+            if (mpSeconds >= 0) net.timeLimit = mpSeconds;
+            else if (mpMode == NetGame::Mode::DuelTimed) net.timeLimit = 600;
+        }
         printf("%s\n", net.status.c_str());
         Uint64 t0 = SDL_GetTicks();
         while (ok && !net.startReceived && SDL_GetTicks() - t0 < 120000) {
@@ -237,7 +280,7 @@ int main(int argc, char** argv) {
                 if (ev.type == SDL_EVENT_QUIT) ok = false;
             }
             if (!net.poll()) ok = false;
-            if (net.isHost() && int(net.players().size()) >= mpHost) net.start();
+            if (net.isHost() && int(net.players().size()) >= mpHost && net.canStart()) net.start();
             SDL_Delay(10);
         }
         if (!ok || !net.startReceived) {
@@ -248,14 +291,24 @@ int main(int argc, char** argv) {
             setup.mission = net.arena;
             setup.player.chassis = gear.chassis, setup.player.weapons = gear.weapons;
             setup.player.armor = gear.armor, setup.player.fireControl = gear.fireControl;
+            setup.player.hasSystems = gear.hasSystems, setup.player.sensors = gear.sensors, setup.player.maneuver = gear.maneuver;
+            setup.player.perks = gear.perks, setup.player.flaws = gear.flaws;
             setup.net = &net;
             MissionResult r = runMission(app, setup, &test);
             if (r.outcome == MissionResult::Error) {
                 fprintf(stderr, "%s\n", r.error.c_str());
                 rc = 1;
             } else {
-                printf("match over: %s\n", r.outcome == MissionResult::Success ? "won" : "lost");
-                for (auto& p : net.players()) printf("  %s %d/%d\n", p.name.c_str(), p.kills, p.deaths);
+                printf("match over: %s\n", r.outcome == MissionResult::Success ? "won" : r.outcome == MissionResult::Alternate ? "draw" : "lost");
+                if (net.mode == NetGame::Mode::CaptureFlag)
+                    printf("  Team 1 %d points (%d captures) / Team 2 %d points (%d captures)\n",
+                           net.teamScore(0), net.teamCaptures(0), net.teamScore(1), net.teamCaptures(1));
+                for (auto& p : net.players()) {
+                    printf("  %s %d/%d", p.name.c_str(), p.kills, p.deaths);
+                    if (NetGame::hasFlags(net.mode)) printf("  %d %s points", p.beaconScore,
+                                                          net.mode == NetGame::Mode::Beacon ? "beacon" : "flag");
+                    printf("\n");
+                }
             }
             net.stop();
         }

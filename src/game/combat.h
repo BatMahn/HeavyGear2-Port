@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../assets/gear.h"
@@ -22,6 +23,12 @@ struct Loadout {
     int ammo = 0;      // -1 unlimited
     float cooldown = 0;
     int burstCount = 0;  // rounds of the current burst (weapon +0x1b4)
+};
+
+struct FiredShot {
+    static constexpr int kBareHands = 0xffff;
+    int weapon = -1;  // MstrWpns.bin index or the built-in bare hands attack
+    int target = -1;  // scene object actually locked by this shot
 };
 
 class Combat {
@@ -90,6 +97,8 @@ public:
     // ECM (FUN_10110d00 / FUN_10110e60): the user toggles it; it runs off a 30 s charge that refills at half rate.
     void toggleEcm(int object);
     bool ecmOn(int object) const { auto it = units_.find(object); return it != units_.end() && it->second.sens.ecmOn; }
+    uint8_t sensorState(int object) const;
+    void setRemoteSensorState(int object, uint8_t state);
     float ecmCharge(int object) const { auto it = units_.find(object); return it == units_.end() ? 0.f : it->second.sens.ecmCharge; }
     // The unit's radar is jammed by an ECM field this sweep (FUN_101117f0 +0x775, FUN_10055ff0); guided missiles
     // lose their guidance and the user's target is dropped.
@@ -118,14 +127,14 @@ public:
     bool changeHandWeapon();
     bool pickUpOrDropWeapon(const Vec3& position);
     void cycleGrenade();
-    bool throwGrenade(const Vec3& position, const Vec3& aim);
+    bool throwGrenade(const Vec3& position, const Vec3& aim, FiredShot* shot = nullptr);
     std::string grenadeStatus() const;
     // Fire the shooter's selected weapon from `muzzle` toward `aim` (world point). False if not ready / empty.
-    bool fire(const Vec3& muzzle, const Vec3& aim) { return fire(playerObject_, muzzle, aim); }
-    bool fire(int shooter, const Vec3& muzzle, const Vec3& aim);
+    bool fire(const Vec3& muzzle, const Vec3& aim, FiredShot* shot = nullptr) { return fire(playerObject_, muzzle, aim, shot); }
+    bool fire(int shooter, const Vec3& muzzle, const Vec3& aim, FiredShot* shot = nullptr);
     // The unit `shooter` is aiming at; guided missiles (AAM, AGM, ATM, HATM) home on it.
     void setAimTarget(int shooter, int target) { aimTarget_[shooter] = target; }
-    bool fireAs(int shooter, const Vec3& muzzle, const Vec3& aim) { return fire(shooter, muzzle, aim); }
+    bool replayFire(int shooter, const Vec3& muzzle, const Vec3& aim, const FiredShot& shot);
     float range(int shooter) const;
     int autoBurst(int shooter) const;  // Auto_Burst (keyword 0x16d, weapon +0x1b8)
     // AI target choice (FUN_100502d0): the summed damage of its loaded weapons and its armour points (gear +0xbec)
@@ -142,11 +151,22 @@ public:
     bool alive(int object) const { return health(object) > 0; }
     bool damageable(int object) const { return units_.count(object) || structure_.count(object); }
     void setInvincible(int object, bool on) { if (units_.count(object)) units_[object].invincible = on; }
+    void setRemoteStructure(int object) { remoteStructures_.insert(object); }
+    bool repair(int object);
+    bool resupply(int object);
+    float serviceRate(int object) const {
+        const auto it = units_.find(object);
+        return it != units_.end() && (it->second.perks & (1u << 8)) ? 2.f : 1.f;
+    }
     // Network play: another machine owns this unit's armour; hits here only show (it takes damage over there).
     void setRemote(int object, bool on) { if (units_.count(object)) units_[object].remote = on; }
     // Network play: set a remote unit's state from its owner (alive and armour fraction).
     void setRemoteHealth(int object, bool alive, float fraction);
     int lastAttacker(int object) const { auto it = units_.find(object); return it == units_.end() ? -1 : it->second.lastAttacker; }
+    bool receivedCriticalHit(int object) const {
+        auto it = units_.find(object);
+        return it != units_.end() && it->second.receivedCriticalHit;
+    }
     void setHitpoints(int object, float hp) {
         auto it = units_.find(object);
         if (it != units_.end()) it->second.hp = std::min(hp, it->second.maxHp > 0 ? it->second.maxHp : hp);
@@ -199,15 +219,18 @@ public:
         bool kill = false;
         if (it != units_.end()) applyCritical(object, it->second, bits, kill);
     }
-    void testHit(int object, float d, const Vec3& p) { applyDamage(object, -1, d, p, 0xff); }
+    void testHit(int object, float d, const Vec3& p, int shooter = -1, uint32_t mask = 0xff) {
+        applyDamage(object, shooter, d, p, mask, false, false);
+    }
     void testClearFlaws(int object, uint32_t bits) { if (units_.count(object)) units_[object].flaws &= ~bits; }
     std::vector<std::string> log;  // part-destroyed messages for the HUD (drained by the game)
     bool multiplayer = false;  // DAT_101fcf44 + 0x1b: heavy hits / criticals don't knock gears down in network play
+    bool friendlyFire = true;
     Audio* audio = nullptr;
     Particles* particles = nullptr;  // effects for hits, explosions and muzzle flashes when set
 
 private:
-    void emitShot(int shooter, const WeaponDef& weapon, const Vec3& muzzle, const Vec3& aim, int target);
+    int emitShot(int shooter, const WeaponDef& weapon, const Vec3& muzzle, const Vec3& aim, int target);
     void updateSensors(float dt);
     Vec3 sensorAxis(int object) const;  // the visual sensor's view axis (see updateSensors)
     static constexpr float kSensorZ = -1.f;  // row 2 points to the back: the test is (viewer - unit) . row 2 > 0.707
@@ -248,8 +271,8 @@ private:
         struct Sensors {
             bool active = true;       // flag bit 20
             double signal = 0, signal1 = 0;  // +0xc50 (filter +0xc38: y = 0.25 x + 0.75 y)
-            uint8_t memory[8] = {};   // +0x14 low nibbles: per team, refreshed to 15 when sensed
-            uint8_t seenBy = 0;       // +0x14 bits 12..: per team, detected
+            uint8_t memory[32] = {};  // per team, refreshed to 15 when sensed, including free-for-all pilots
+            uint32_t seenBy = 0;      // per team, detected
             float sweep = 0;          // radar +0x738 against the 0.2 s period +0x734
             uint8_t off = 0;          // sub-sensors knocked out (FUN_10119820): 1 visual 2 ultrasonic 4 motion 8 magnetic 16 radar
             bool damaged = false;     // the SENSORS display blinks (+0x179)
@@ -264,18 +287,23 @@ private:
         } sens;
         float shotDamage = 0, hitDamage = 0;  // brain +0x94 / +0x98
         uint32_t perks = 0, flaws = 0;
+        uint32_t perksBase = 0, flawsBase = 0;
         int lastAttacker = -1;
+        bool systemCritical = false;
+        bool receivedCriticalHit = false;
         std::vector<Part> parts;
         float smokeTimer = 0;
         // original damage model (FUN_10058fd0 / FUN_10059240): hp holds the armour value x10, which hits wear down
         bool armoured = false;      // gear / vehicle with an armour stat; otherwise structure points
         int fireControl = 0;        // damage multiplier index for its own shots (+0xbe8, criticals lower it)
+        int fireControlBase = 0;
         bool gear = false;          // bipedal gear (vtable 0x101434a0): FUN_100618a0 / FUN_10062430 criticals
         int movement = 0, movementBase = 0;  // +0xbf8 (criticals take it down to 1)
         int maneuverNow = 0;        // +0xbf4
         int knock = 0;              // pending knock-down trigger
         bool commsLost = false;     // FUN_100622b0
         std::vector<bool> broken;   // per loadout entry: knocked out by a critical hit
+        std::vector<Loadout> lostMounts;  // can be restored by a Strategic repair bay
         const WeaponDef* first = nullptr;  // the weapon object in slot 0 of +0xb88 (first hardpoint placed)
         std::string damageTexture;
         bool cripple = false;       // trigger 15 for the body (+0xc12 set)
@@ -293,8 +321,8 @@ private:
     static bool grenadeWeapon(const Loadout& weapon) {
         return weapon.def->type == 3 || weapon.def->type == 7 || weapon.def->type == 0x84;
     }
-    void resetWeaponSelection(Unit& unit);
-    bool fireSelected(int shooter, Unit& unit, int index, const Vec3& muzzle, const Vec3& aim);
+    void resetWeaponSelection(Unit& unit, bool preserve = false);
+    bool fireSelected(int shooter, Unit& unit, int index, const Vec3& muzzle, const Vec3& aim, FiredShot* shot);
     int field(int object, int word, int shift, int width) const {
         auto it = units_.find(object);
         if (it == units_.end()) return 0;
@@ -341,6 +369,7 @@ private:
     float envClock_ = 0;
     void destroyObject(int object, const Vec3& p);
     std::map<int, float> structure_;  // destructible objects without an armour stat: structure points left
+    std::unordered_set<int> remoteStructures_;
     std::vector<Loadout> buildLoadout(const GearDef& def);
     void partDestroyed(int object, Unit& u, Part& part, const Vec3& at);
 

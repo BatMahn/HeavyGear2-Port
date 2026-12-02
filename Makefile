@@ -22,10 +22,15 @@ TOOL_SRC  := $(CORE_SRC) tools/hg2extract.cpp
 GAME_OBJ := $(GAME_SRC:%.cpp=$(BUILD)/%.o) $(INDEO_SRC:%.c=$(BUILD)/%.o)
 TOOL_OBJ := $(TOOL_SRC:%.cpp=$(BUILD)/%.o)
 
-.PHONY: all hg2 tools clean shaders
+.PHONY: all hg2 tools clean shaders check-net
 all: tools
 hg2: $(BUILD)/hg2
 tools: $(BUILD)/hg2extract
+check-net: $(BUILD)/net-session-test
+	$(BUILD)/net-session-test
+
+$(BUILD)/net-session-test: $(BUILD)/tests/net_session.o $(BUILD)/src/net/net.o
+	$(CXX) -o $@ $^ $(SDL_LIBS)
 
 $(BUILD)/hg2: $(GAME_OBJ)
 	$(CXX) -o $@ $^ $(LIBS)
@@ -47,4 +52,4 @@ shaders:
 clean:
 	rm -rf $(BUILD)
 
--include $(GAME_OBJ:.o=.d) $(TOOL_OBJ:.o=.d)
+-include $(GAME_OBJ:.o=.d) $(TOOL_OBJ:.o=.d) $(BUILD)/tests/net_session.d

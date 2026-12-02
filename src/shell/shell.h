@@ -194,9 +194,21 @@ private:
     bool moviesEnabled_ = true;
     // network play
     NetGame net_;
-    std::string mpAddr_ = "127.0.0.1", mpName_;
-    int mpField_ = 0;              // focused text field: 0 name, 1 address
-    int mpArena_ = 0, mpFrags_ = 10, mpMinutes_ = 10;
+    NetDiscovery mpDiscovery_;
+    std::vector<std::string> mpLanAddresses_;
+    std::vector<int> mpArenaChoices_;
+    struct MultiplayerArena { std::string id, name; uint32_t modes; };
+    std::vector<MultiplayerArena> mpArenas_;
+    bool mpArenasLoaded_ = false;
+    std::string mpAddr_ = "127.0.0.1", mpName_, mpGameName_;
+    std::string mpChatDraft_;
+    bool mpTeamChat_ = false;
+    int mpField_ = 0;              // focused text field: 0 pilot name, 1 address, 2 chat, 3 game name
+    int mpArena_ = 0, mpFrags_ = 0, mpMinutes_ = 0;
+    int mpPlayerLimit_ = NetGame::kMaxPlayers;
+    int mpBeaconLimit_ = 20, mpFlagLimit_ = 100, mpCaptureLimit_ = 0, mpDuelMinutes_ = 10, mpSuddenDuelMinutes_ = 0, mpLivesLimit_ = 0;
+    bool mpFriendlyFire_ = false;
+    NetGame::Mode mpMode_ = NetGame::Mode::Deathmatch;
     NetGear mpGear() const;
     std::string mpScores_;
 };

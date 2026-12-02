@@ -182,8 +182,11 @@ void Combat::setRemoteHealth(int object, bool alive, float fraction) {
 void Combat::setSystems(int object, int sensors, int maneuver, uint32_t perks, uint32_t flaws) {
     auto it = units_.find(object);
     if (it == units_.end()) return;
-    it->second.sensors = sensors, it->second.maneuverStat = maneuver, it->second.perks = perks, it->second.flaws = flaws;
-    it->second.maneuverNow = maneuver;
+    Unit& u = it->second;
+    u.sensors = sensors;
+    u.maneuverStat = u.maneuverNow = maneuver;
+    u.perks = u.perksBase = perks;
+    u.flaws = u.flawsBase = flaws;
 }
 
 float Combat::concealment(int object) const {
@@ -202,7 +205,7 @@ void Combat::setStats(int object, int armor, int fireControl) {
     float k = float(armor) * 10.f / std::max(1.f, u.maxHp);
     u.hp = u.maxHp = float(armor) * 10.f;
     for (auto& p : u.parts) p.hp *= k, p.maxHp *= k;
-    u.fireControl = fireControl;
+    u.fireControl = u.fireControlBase = fireControl;
 }
 
 void Combat::addUnit(int object, const GearDef& def) {
@@ -216,8 +219,11 @@ void Combat::addUnit(int object, const GearDef& def) {
     // FUN_1004bcf0 stores Armor x 10; things without it use their structure points (0xad)
     float hp = u.armoured ? float(def.armor) * 10.f : float(def.hitPoints > 0 ? def.hitPoints : 50);
     u.hp = u.maxHp = hp;
-    u.fireControl = def.fireControl;
-    u.sensors = def.sensors, u.maneuverStat = def.maneuverability, u.perks = def.perks, u.flaws = def.flaws;
+    u.fireControl = u.fireControlBase = def.fireControl;
+    u.sensors = def.sensors;
+    u.maneuverStat = def.maneuverability;
+    u.perks = u.perksBase = def.perks;
+    u.flaws = u.flawsBase = def.flaws;
     for (int i = 0; i < 6; i++) u.sens.det[i] = def.detection[i];
     u.maneuverNow = def.maneuverability;
     u.movement = u.movementBase = std::max(1, def.movement1);
@@ -297,7 +303,6 @@ bool Combat::muzzle(int shooter, Vec3& out) const {
 
 void Combat::partDestroyed(int object, Unit& u, Part& part, const Vec3& at) {
     part.gone = true, part.hp = 0;
-    if (particles) particles->spawn("DAMAGE_SPARK", at, 1.f);
     if (audio) audio->play("expmed01.wav", 0.8f, &at, 500.f);  // (explsm01.wav, used before, does not exist)
     const char* what = part.region == 'H' ? "SENSORS DESTROYED" : part.region == 'A' ? "RIGHT ARM DESTROYED"
                      : part.region == 'a' ? "LEFT ARM DESTROYED" : part.region == 'L' ? "RIGHT LEG DAMAGED"
@@ -308,11 +313,17 @@ void Combat::partDestroyed(int object, Unit& u, Part& part, const Vec3& at) {
         // the arm comes off with whatever is mounted on it
         scene_->hideFrame(object, part.frame);
         auto& lo = u.loadout;
-        for (size_t k = 0; k < lo.size();)
-            if (scene_->frameUnder(object, "hp" + std::to_string(lo[k].slot), part.frame))
+        for (size_t k = 0; k < lo.size();) {
+            if (scene_->frameUnder(object, "hp" + std::to_string(lo[k].slot), part.frame)) {
+                u.lostMounts.push_back(lo[k]);
                 lo.erase(lo.begin() + long(k)), u.broken.erase(u.broken.begin() + long(k));
-            else k++;
-        if (u.selected >= int(lo.size())) u.selected = 0;
+                for (int* index : {&u.selected, &u.hand, &u.grenade}) {
+                    if (*index == int(k)) *index = -1;
+                    else if (*index > int(k)) --*index;
+                }
+            } else ++k;
+        }
+        resetWeaponSelection(u, true);
     }
     // structural torso parts carry the gear
     if (part.system == 2 && part.region == 'T') u.hp = std::min(u.hp, 0.f);
@@ -407,7 +418,7 @@ float Combat::longestRange(int shooter) const {
 void Combat::selectWeapon(int i) {
     auto& u = units_[playerObject_];
     if (i >= 0 && i < int(u.loadout.size())) {
-        if (multiplayer || !grenadeWeapon(u.loadout[size_t(i)])) u.selected = i;
+        if (!grenadeWeapon(u.loadout[size_t(i)])) u.selected = i;
         if (handWeapon(u.loadout[size_t(i)])) u.hand = i;
     }
 }
@@ -428,22 +439,21 @@ void Combat::nextWeapon() {
     for (int step = 1; step < count; ++step) {
         const int i = (u.selected + step) % count;
         const Loadout& weapon = u.loadout[size_t(i)];
-        if (!multiplayer && (grenadeWeapon(weapon) || (handWeapon(weapon) && u.hand != i))) continue;
+        if (grenadeWeapon(weapon) || (handWeapon(weapon) && u.hand != i)) continue;
         u.selected = i;
         return;
     }
 }
 
-void Combat::resetWeaponSelection(Unit& u) {
-    u.selected = 0;
-    u.hand = u.grenade = -1;
+void Combat::resetWeaponSelection(Unit& u, bool preserve) {
+    if (!preserve) u.selected = u.hand = u.grenade = -1;
     for (int i = 0; i < int(u.loadout.size()); ++i) {
         if (u.hand < 0 && handWeapon(u.loadout[size_t(i)])) u.hand = i;
         if (u.grenade < 0 && grenadeWeapon(u.loadout[size_t(i)])) u.grenade = i;
     }
-    if (u.grenade == 0 && !multiplayer) {
+    if (u.selected < 0) {
         const auto first = std::find_if(u.loadout.begin(), u.loadout.end(), [](const Loadout& w) { return !grenadeWeapon(w); });
-        if (first != u.loadout.end()) u.selected = int(first - u.loadout.begin());
+        u.selected = first != u.loadout.end() ? int(first - u.loadout.begin()) : 0;
     }
 }
 
@@ -497,15 +507,15 @@ bool Combat::pickUpOrDropWeapon(const Vec3& position) {
     return true;
 }
 
-bool Combat::fire(int shooter, const Vec3& muzzle, const Vec3& aim) {
+bool Combat::fire(int shooter, const Vec3& muzzle, const Vec3& aim, FiredShot* shot) {
     auto it = units_.find(shooter);
     if (it == units_.end() || it->second.loadout.empty() || it->second.hp <= 0) return false;
-    if (!multiplayer && shooter == playerObject_ && grenadeWeapon(it->second.loadout[size_t(it->second.selected)]))
+    if (shooter == playerObject_ && grenadeWeapon(it->second.loadout[size_t(it->second.selected)]))
         return false;
-    return fireSelected(shooter, it->second, it->second.selected, muzzle, aim);
+    return fireSelected(shooter, it->second, it->second.selected, muzzle, aim, shot);
 }
 
-bool Combat::fireSelected(int shooter, Unit& u, int index, const Vec3& muzzle, const Vec3& aim) {
+bool Combat::fireSelected(int shooter, Unit& u, int index, const Vec3& muzzle, const Vec3& aim, FiredShot* shot) {
     Loadout& l = u.loadout[size_t(index)];
     if (l.cooldown > 0 || l.ammo == 0 || u.broken[size_t(index)]) return false;
     const WeaponDef& w = *l.def;
@@ -516,7 +526,8 @@ bool Combat::fireSelected(int shooter, Unit& u, int index, const Vec3& muzzle, c
     u.shotDamage += &w == &bareHands_ ? u.handDamage : w.damage;  // FUN_10050190
     if (l.ammo > 0) l.ammo--;
     const auto target = aimTarget_.find(shooter);
-    emitShot(shooter, w, muzzle, aim, target == aimTarget_.end() ? -1 : target->second);
+    const int locked = emitShot(shooter, w, muzzle, aim, target == aimTarget_.end() ? -1 : target->second);
+    if (shot) *shot = {&w == &bareHands_ ? FiredShot::kBareHands : int(&w - weapons_.data()), locked};
     return true;
 }
 
@@ -533,10 +544,10 @@ void Combat::cycleGrenade() {
     }
 }
 
-bool Combat::throwGrenade(const Vec3& position, const Vec3& aim) {
+bool Combat::throwGrenade(const Vec3& position, const Vec3& aim, FiredShot* shot) {
     auto it = units_.find(playerObject_);
     return it != units_.end() && it->second.hp > 0 && it->second.grenade >= 0 &&
-           fireSelected(playerObject_, it->second, it->second.grenade, position, aim);
+           fireSelected(playerObject_, it->second, it->second.grenade, position, aim, shot);
 }
 
 std::string Combat::grenadeStatus() const {
@@ -546,7 +557,21 @@ std::string Combat::grenadeStatus() const {
     return g.def->name + " " + std::to_string(g.ammo);
 }
 
-void Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const Vec3& aim, int target) {
+bool Combat::replayFire(int shooter, const Vec3& muzzle, const Vec3& aim, const FiredShot& shot) {
+    if (shot.weapon < 0) return fire(shooter, muzzle, aim);  // peers that send no weapon ID
+    auto it = units_.find(shooter);
+    const bool bareHands = shot.weapon == FiredShot::kBareHands;
+    if (it == units_.end() || (!bareHands && size_t(shot.weapon) >= weapons_.size())) return false;
+    const WeaponDef& w = bareHands ? bareHands_ : weapons_[size_t(shot.weapon)];
+    const auto& loadout = it->second.loadout;
+    if (std::none_of(loadout.begin(), loadout.end(), [&](const Loadout& l) { return l.def == &w; })) return false;
+    // The sender already checked ammunition and cadence. Arrival times can differ from firing times.
+    const int locked = emitShot(shooter, w, muzzle, aim, shot.target);
+    if (getenv("HG2_DEBUG")) SDL_Log("net: remote object %d fired %s (lock %d)", shooter, w.name.c_str(), locked);
+    return true;
+}
+
+int Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const Vec3& aim, int target) {
     shotsBy[shooter]++;
     Vec3 dir = normalize(aim - muzzle);
     if (audio) audio->play(w.fireSound, shooter == playerObject_ ? 0.6f : 0.8f, &muzzle, 500.f);
@@ -562,7 +587,7 @@ void Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const
         const int obj = scene_->raycast(muzzle, end, shooter, t);
         if (obj >= 0 && t <= scene_->terrainRay(muzzle, end))
             impact(muzzle + (end - muzzle) * t, w, obj, shooter);
-        return;
+        return -1;
     }
     if (w.beam()) {  // hitscan
         Vec3 end = muzzle + dir * range;
@@ -574,7 +599,7 @@ void Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const
             impact(end, w, to <= tg ? obj : -1, shooter);
         }
         shots_.push_back({muzzle, end - muzzle, 0.08f, &w, true, shooter});
-        return;
+        return -1;
     }
     const bool thrown = w.type == 3 || w.type == 7 || w.type == 0x84;
     float speed = thrown ? std::max(1.f, w.velocity) : std::max(60.f, w.velocity);
@@ -590,6 +615,7 @@ void Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const
     }
     if (explosive(w)) sh.trail = startTrail(std::max(0, w.trailEffect), muzzle);
     shots_.push_back(sh);
+    return sh.target;
 }
 
 bool Combat::explosive(const WeaponDef& w) {
@@ -676,6 +702,12 @@ void Combat::impact(const Vec3& p, const WeaponDef& w, int object, int shooter, 
 
 void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32_t mask, bool haywire, bool directional) {
     if (object < 0 || size_t(object) >= damage.size() || d <= 0) return;
+    if (remoteStructures_.count(object)) return;
+    if (!friendlyFire && shooter >= 0 && shooter != object) {
+        const auto& objects = scene_->mission().objects;
+        if (size_t(object) < objects.size() && size_t(shooter) < objects.size() &&
+            objects[size_t(object)].team == objects[size_t(shooter)].team) return;
+    }
     {
         // FUN_10063460: no damage once the gear is going down (+0xc10) or its pilot is out (+0xc11)
         auto it = units_.find(object);
@@ -737,6 +769,12 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
             // FUN_100618a0 / FUN_10058fd0: D >= 6A destroys, >= 3A heavy, >= 2A medium, >= 0.2A light
             const int sev = d >= 6.f * A ? 6 : d >= 3.f * A ? 3 : d >= 2.f * A ? 2 : d >= 0.2f * A ? 1 : 0;
             crit = criticalRoll(object, un, float(sev), mask);
+            // First Critical in FUN_10063460 checks the hostile hit's medium/heavy bits before system damage.
+            if ((crit & 0x60000000u) && shooter >= 0) {
+                const auto& objects = scene_->mission().objects;
+                if (size_t(shooter) < objects.size() && size_t(object) < objects.size() &&
+                    objects[size_t(shooter)].team != objects[size_t(object)].team) un.receivedCriticalHit = true;
+            }
             // heavy hits on a gear from the front or back knock it over (single player, ECY 0x11 / 0x12)
             if ((crit & 0x40000000u) && un.gear && !multiplayer && !un.knock && (dirBit == 1 || dirBit == 2))
                 un.knock = dirBit == 1 ? 0x11 : 0x12;
@@ -805,6 +843,59 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
             destroyObject(object, p);
         }
     }
+}
+
+bool Combat::resupply(int object) {
+    const auto it = units_.find(object);
+    if (it == units_.end() || it->second.hp <= 0) return false;
+    bool changed = false;
+    for (auto& weapon : it->second.loadout) {
+        if (weapon.ammo < 0 || weapon.ammo >= weapon.def->ammunition) continue;
+        weapon.ammo = std::min(weapon.ammo + 5, weapon.def->ammunition);
+        weapon.cooldown = 0.f;
+        changed = true;
+    }
+    return changed;
+}
+
+bool Combat::repair(int object) {
+    const auto it = units_.find(object);
+    if (it == units_.end() || !alive(object)) return false;
+    Unit& unit = it->second;
+    const bool clearedWeapons = std::any_of(unit.broken.begin(), unit.broken.end(), [](bool broken) { return broken; });
+    if (clearedWeapons) std::fill(unit.broken.begin(), unit.broken.end(), false);
+    // FUN_10074880 repairs the first unfinished system on each service tick.
+    if (unit.hp < unit.maxHp) {
+        unit.hp = std::min(unit.hp + 1.f, unit.maxHp);
+        return true;
+    }
+    if (unit.movement < unit.movementBase) {
+        ++unit.movement;
+        unit.cripple = false;
+        return true;
+    }
+    if (unit.fireControl < unit.fireControlBase) {
+        ++unit.fireControl;
+        return true;
+    }
+    if (!unit.systemCritical && unit.perks == unit.perksBase && unit.flaws == unit.flawsBase &&
+        std::all_of(unit.parts.begin(), unit.parts.end(), [](const Part& p) { return !p.gone && p.hp >= p.maxHp; })) return clearedWeapons;
+    unit.perks = unit.perksBase;
+    unit.flaws = unit.flawsBase;
+    unit.maneuverNow = unit.maneuverStat;
+    unit.systemCritical = unit.commsLost = unit.cripple = false;
+    unit.sens.off = 0;
+    unit.sens.damaged = false;
+    if (!unit.lostMounts.empty()) {
+        if (unit.loadout.empty()) unit.selected = -1;
+        unit.loadout.insert(unit.loadout.end(), unit.lostMounts.begin(), unit.lostMounts.end());
+        unit.lostMounts.clear();
+        unit.broken.resize(unit.loadout.size(), false);
+        resetWeaponSelection(unit, true);
+    }
+    for (auto& part : unit.parts) part.hp = part.maxHp, part.gone = false;
+    scene_->clearDamage(object);
+    return true;
 }
 
 void Combat::finishGear(int object, Unit& u, const Vec3& p, bool delayed, bool& kill) {
@@ -1067,7 +1158,7 @@ void Combat::applyCritical(int object, Unit& u, uint32_t bits, bool& kill) {
             case 0x800: fc(1), msg("FIRE CONTROL DAMAGED"); break;
             case 0x1000: fc(u.fireControl < -3 ? 1 : 2), fc(1), msg("FIRE CONTROL DAMAGED"); break;
             case 0x2000:
-                if (u.gear && (u.perks >> 31 & 1)) { u.perks &= ~(1u << 31); break; }  // Shielded Weapons
+                if (u.gear && (u.perks >> 31 & 1)) { u.perks &= ~(1u << 31); continue; }  // Shielded Weapons
                 if (!u.broken.empty()) {
                     u.broken[size_t(rand()) % u.broken.size()] = true;
                     msg("WEAPON DAMAGED");
@@ -1080,7 +1171,7 @@ void Combat::applyCritical(int object, Unit& u, uint32_t bits, bool& kill) {
             // the roll is absorbed once by Ammo_Fuel_Containment_System (PERKSTBL id 1, bit 0), not Backup Life
             // Support (id 5, bit 4). The original's choice, kept.
             case 0x8000:
-                if (u.perks & 1) { u.perks &= ~1u; break; }
+                if (u.perks & 1) { u.perks &= ~1u; continue; }
                 if ((u.flaws >> 24 & 1) ? (rand() & 2) != 0 : (rand() & 1) == 0) kill = true;
                 else immobile(), msg("DRIVE SYSTEM DAMAGED");
                 break;
@@ -1100,6 +1191,7 @@ void Combat::applyCritical(int object, Unit& u, uint32_t bits, bool& kill) {
             case 0x40000000: u.hp = std::max(0.f, u.hp - (u.gear ? 25.f : 20.f)); break;
             default: break;
         }
+        if (b >= 0x80 && b <= 0x80000) u.systemCritical = true;
     }
 }
 
@@ -1350,7 +1442,7 @@ namespace hg2 {
 // raises its signal (+0xc50); AI units see an enemy while its concealment is within that signal (FUN_100ba1c0).
 namespace {
 constexpr float kEcmRadius[8] = {0, 150, 250, 350, 450, 550, 650, 750};  // DAT_1015a578
-inline int teamSlot(int team) { return std::clamp(team - 99, 0, 7); }
+inline int teamSlot(int team) { return std::clamp(team - 99, 0, 31); }
 inline float sens01(float x) { return std::clamp(x, 0.f, 1.f); }
 }  // namespace
 
@@ -1379,6 +1471,22 @@ void Combat::toggleEcm(int object) {
     auto it = units_.find(object);
     if (it == units_.end() || !(it->second.perks & 0x1c00u)) return;
     it->second.sens.ecmOn = !it->second.sens.ecmOn;
+}
+
+uint8_t Combat::sensorState(int object) const {
+    auto it = units_.find(object);
+    if (it == units_.end()) return 0;
+    const auto& sensors = it->second.sens;
+    return uint8_t(sensors.active | (sensors.ecmOn << 1) | (sensors.off << 2));
+}
+
+void Combat::setRemoteSensorState(int object, uint8_t state) {
+    auto it = units_.find(object);
+    if (it == units_.end() || !it->second.remote) return;
+    auto& sensors = it->second.sens;
+    sensors.active = (state & 1) != 0;
+    sensors.ecmOn = (state & 2) != 0;
+    sensors.off = (state >> 2) & 31;
 }
 
 bool Combat::overAccurate(int object) const {
@@ -1424,9 +1532,11 @@ void Combat::updateSensors(float dt) {
     jamFields_.clear();
     for (auto& [obj, u] : units_) {
         auto& s = u.sens;
-        if (s.ecmCharge <= 0) s.ecmOn = false;
-        if (!s.ecmOn) { s.ecmCharge = std::min(30.f, s.ecmCharge + dt * 0.5f); continue; }
-        s.ecmCharge = std::max(0.f, s.ecmCharge - dt);
+        if (!u.remote) {
+            if (s.ecmCharge <= 0) s.ecmOn = false;
+            s.ecmCharge = s.ecmOn ? std::max(0.f, s.ecmCharge - dt) : std::min(30.f, s.ecmCharge + dt * 0.5f);
+        }
+        if (!s.ecmOn) continue;
         int level = int(u.perks >> 10 & 7);
         if (u.hp > 0 && level > 0 && s.havePos) jamFields_.push_back({s.lastPos, kEcmRadius[level]});
     }
@@ -1467,7 +1577,7 @@ void Combat::updateSensors(float dt) {
         if ((vs.sweep += dt) < 0.2f) continue;  // +0x734: a sweep every 0.2 s
         vs.sweep = 0;
         const int tv = objs[size_t(vo)].team, slot = teamSlot(tv);
-        const uint8_t bit = uint8_t(1u << slot);
+        const uint32_t bit = 1u << slot;
         const int S = std::min(V.sensors, 5);
         // the contact list (FUN_1010fd40; the user's isn't rebuilt while jammed); once the shared one-second clock
         // runs out the memory fades: a unit no team remembers drops off this team's detected set, and the user's
@@ -1477,7 +1587,7 @@ void Combat::updateSensors(float dt) {
             for (auto& [to, T] : units_) {
                 bool any = false;
                 for (uint8_t n : T.sens.memory) any = any || n;
-                if (!any) T.sens.seenBy &= uint8_t(~bit);
+                if (!any) T.sens.seenBy &= ~bit;
                 else if ((T.sens.seenBy & bit) && user && T.sens.memory[slot]) T.sens.memory[slot]--;
             }
             decayClock_ = 0;

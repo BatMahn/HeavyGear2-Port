@@ -72,8 +72,12 @@ SDL_GPUShader* Renderer::makeShader(bool vertex) {
 
 SDL_GPUGraphicsPipeline* Renderer::makePipeline(bool blend, bool background, bool additive, bool multiply) {
     SDL_GPUShader* vs = makeShader(true);
+    if (!vs) return nullptr;
     SDL_GPUShader* fs = makeShader(false);
-    if (!vs || !fs) return nullptr;
+    if (!fs) {
+        SDL_ReleaseGPUShader(dev_, vs);
+        return nullptr;
+    }
     SDL_GPUVertexBufferDescription vbd{};
     vbd.slot = 0;
     vbd.pitch = sizeof(Vertex);
@@ -215,13 +219,9 @@ void Renderer::shutdown() {
     if (offscreen_) SDL_ReleaseGPUTexture(dev_, offscreen_);
     if (sampler_) SDL_ReleaseGPUSampler(dev_, sampler_);
     if (clampSampler_) SDL_ReleaseGPUSampler(dev_, clampSampler_);
-    if (opaque_) SDL_ReleaseGPUGraphicsPipeline(dev_, opaque_);
-    if (blended_) SDL_ReleaseGPUGraphicsPipeline(dev_, blended_);
-    if (background_) SDL_ReleaseGPUGraphicsPipeline(dev_, background_);
-    if (overlayPipe_) SDL_ReleaseGPUGraphicsPipeline(dev_, overlayPipe_);
+    releasePipelines();
     if (overlayVB_) SDL_ReleaseGPUBuffer(dev_, overlayVB_);
     if (overlayTB_) SDL_ReleaseGPUTransferBuffer(dev_, overlayTB_);
-    if (additive_) SDL_ReleaseGPUGraphicsPipeline(dev_, additive_);
     if (dynamicVB_) SDL_ReleaseGPUBuffer(dev_, dynamicVB_);
     if (dynamicTB_) SDL_ReleaseGPUTransferBuffer(dev_, dynamicTB_);
     if (!offscreenMode_) SDL_ReleaseWindowFromGPUDevice(dev_, win_);

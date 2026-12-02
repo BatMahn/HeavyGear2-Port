@@ -104,7 +104,7 @@ public:
     int squadSize(int leader, int group = -1, int member = -1) const;
     void setAutoSleep(int object, bool on) { if (Unit* u = find(object)) u->autoSleep = on, u->dozing = u->dozing && on; }
     bool dozing(int object) const { const Unit* u = find(object); return u && u->dozing; }
-    bool teleport(int object, const Vec3& p);
+    bool teleport(int object, const Vec3& p, bool snapToTerrain = true);
     bool face(int object, const Vec3& p);
     int relation(int object, int ref) const;
     // Team alert levels (scripts number teams from 0: mission team - 99)

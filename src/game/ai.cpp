@@ -264,10 +264,10 @@ void AiSystem::nearMiss(int o, int shooter) {
     alertEvent(team - 99, 3);
 }
 
-bool AiSystem::teleport(int o, const Vec3& p) {
+bool AiSystem::teleport(int o, const Vec3& p, bool snapToTerrain) {
     Unit* u = find(o);
     if (!u) return false;
-    u->body.teleport(scene_->hasTerrain() ? Vec3(p.x, scene_->groundHeight(p.x, p.z), p.z) : p);
+    u->body.teleport(snapToTerrain && scene_->hasTerrain() ? Vec3(p.x, scene_->groundHeight(p.x, p.z), p.z) : p);
     return true;
 }
 bool AiSystem::face(int o, const Vec3& p) {

@@ -39,6 +39,7 @@ bool Player::initObject(const FileSystem& fs, Scene& scene, int index) {
     const MissionDef& d = m.defs[size_t(o.defIndex)];
     if (!parseGearDef(d.data, d.size, def_)) return false;
     object_ = index;
+    elevator_ = -1;
     pos_ = Vec3(float(o.pos[0]), float(o.pos[1]), float(o.pos[2]));
     yaw_ = float(o.rot[0]) * kDeg;
     Bytes b;
@@ -55,8 +56,11 @@ bool Player::initObject(const FileSystem& fs, Scene& scene, int index) {
         SDL_Log("player gear: %s movement %d/%d (vmax %.1f / skates %.1f) walk %.1f, %zu animation states (kneel %d prone %d jump %d skates %d)",
                 def_.geometry.empty() ? "?" : def_.geometry[0].c_str(), def_.movement1, def_.movement2, vmaxWalk_, vmaxSkate_,
                 walkLimit_, ecy_.states.size(), sKneel_, sProne_, sJump_, sSkate_);
-    // on the ground; a mission without terrain (space: hulls and stations) keeps the placed height
-    if (scene.hasTerrain()) pos_.y = scene.groundHeight(pos_.x, pos_.z);
+    // Frames can start on elevated collision geometry, such as S22's rooftop patrol.
+    if (scene.hasTerrain()) {
+        const float ground = scene.groundHeight(pos_.x, pos_.z);
+        pos_.y = o.type == 0x53 ? std::max(pos_.y, ground) : ground;
+    }
     setupChassis(o.type);
     return true;
 }
@@ -207,6 +211,12 @@ void Player::update(float dt, const PlayerInput& in) {
         scene_->setObjectPose(object_, pos_, yaw_, set_, frame_, pitch_, roll_);  // a wreck keeps its tilt
         scene_->setObjectTwist(object_, 0);
         return;
+    }
+    // FUN_10074150 translates riders with the elevator. Apply its movement since our last contact probe.
+    if (elevator_ >= 0) {
+        Vec3 now;
+        if (!scene_->objectHidden(elevator_) && scene_->objectPosition(elevator_, now)) pos_ += now - elevatorPosition_;
+        elevator_ = -1;
     }
     const bool ecy = canWalk();
     float thr = lockForward_ ? 0.f : in.throttle, str = lockForward_ ? 0.f : in.strafe;
@@ -424,7 +434,8 @@ void Player::update(float dt, const PlayerInput& in) {
     // vertical (FUN_1003cc30): the ground is the support the downward probes find (terrain or an object's top);
     // gravity acts all the time and the contact stops the fall. The body counts as grounded until it is more than
     // 2 m above the ground (the player's gear: 0.5 m).
-    float ground = biped ? support(supportN_) : 0.f;
+    int supportingObject = -1;
+    float ground = biped ? support(supportN_, supportingObject) : 0.f;
     const float radius = this->radius();
     // FUN_1003b850 in space: the hull only pulls along its normal when the gear is within 1.1 m of it.
     // The vehicle chassis handle their suspension in chassisStep.
@@ -467,6 +478,8 @@ void Player::update(float dt, const PlayerInput& in) {
             if (landed) {
                 footfall();  // landing: the surface's footstep sound and dust (FUN_10067570)
             }
+            if (supportingObject >= 0 && scene_->mission().objects[size_t(supportingObject)].type == 0x60 &&
+                scene_->objectPosition(supportingObject, elevatorPosition_)) elevator_ = supportingObject;
         } else if (pos_.y - ground > (pilot ? 0.5f : 2.f)) {
             air_ = true;  // walked off an edge
         }
@@ -585,7 +598,8 @@ int Player::unitFilter() const {
 // to T +- 1.5X - rY. The support is the highest crossing above the terrain under the body's centre whose polygon
 // faces up (n . Y > 0.7, DAT_10140cf0); with none it is the terrain (FUN_10095940). Only polygons crossed from their
 // front count, so a probe starting inside or under a model's floor passes up through it.
-float Player::support(Vec3& normal) {
+float Player::support(Vec3& normal, int& object) {
+    object = -1;
     float best = scene_->hasTerrain() ? scene_->groundHeight(pos_.x, pos_.z) : -std::numeric_limits<float>::infinity();
     normal = scene_->groundNormal(pos_.x, pos_.z);
     const float r = radius();
@@ -597,7 +611,7 @@ float Player::support(Vec3& normal) {
         Scene::SegmentHit h;
         if (!scene_->segment(from[k], to[k], object_, units, h)) continue;
         float y = from[k].y + (to[k].y - from[k].y) * h.t;
-        if (y > best && h.n.y > 0.7f) best = y, normal = h.n;
+        if (y > best && h.n.y > 0.7f) best = y, normal = h.n, object = h.object;
     }
     return best;
 }

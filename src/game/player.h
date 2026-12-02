@@ -31,7 +31,8 @@ public:
     bool initObject(const FileSystem& fs, Scene& scene, int object);  // any gear / vehicle object
     bool canWalk() const { return !ecy_.states.empty(); }
     void setYaw(float y) { yaw_ = y; }
-    void teleport(const Vec3& p) { pos_ = p, vy_ = 0, air_ = false; }
+    void setTilt(float pitch, float roll) { pitch_ = pitch; roll_ = roll; }
+    void teleport(const Vec3& p) { pos_ = p, vy_ = 0, air_ = false, elevator_ = -1; }
     void halt() { speed_ = 0, strafe_ = 0; }  // FullStop: motion zeroed on the spot
     void update(float dt, const PlayerInput& in);
     bool active() const { return object_ >= 0; }
@@ -112,7 +113,7 @@ private:
     // pushed through objects (FUN_100a63d0's second loop), gathered after the move and applied to the velocity in the
     // next physics step (FUN_10058710).
     struct Contact { Vec3 p, n; float depth, k, c; };
-    float support(Vec3& normal);
+    float support(Vec3& normal, int& object);
     // Per-class ground contact (the class vtables' +0x28c probes and +0x170 contact handlers; see "Collision" in
     // docs/FORMATS.md): bipeds, infantry, chicken walkers and frames use the biped probes above; Jeeps (0x4e) ride
     // on wheel springs, Mounts (0x51) on four leg springs, hovertanks (0x4f) on a height-limited lift. Those three
@@ -160,6 +161,8 @@ private:
     bool dead_ = false;
     std::vector<Contact> contacts_;
     Vec3 supportN_{0, 1, 0};   // +0xfc0: the normal of what the body stands on
+    int elevator_ = -1;
+    Vec3 elevatorPosition_;   // last placement of the deck beneath the gear
     float radius_ = -1;
     bool crippled_ = false, crippleWant_ = false;
     float impact_ = 0;

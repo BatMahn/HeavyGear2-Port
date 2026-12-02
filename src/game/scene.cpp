@@ -685,7 +685,7 @@ void Scene::addInstance(size_t index) {
         // trees have no proxy, so nothing collides with them. The spawn point markers (0x56-0x59) never join the
         // object lists and lights release their object (see above); 0x5c is a marker too.
         bool noColl = o.type == 0x162 || o.type == 0x61 || o.type == 0x47 || (o.type >= 0x56 && o.type <= 0x59) ||
-                      o.type == 0x5c || o.isLight;
+                      o.type == 0x5c || o.type == 0x62 || o.isLight;
         inst.collides = !noColl;
         // Unit classes (biped 0x48, Jeep 0x4e, hovertank 0x4f, infantry 0x50, mount 0x51, chicken walker 0x52, frame
         // 0x53, ghosts 0x13d - FUN_10066d10, a unit with a brain): dynamic proxies, tested against other units only in

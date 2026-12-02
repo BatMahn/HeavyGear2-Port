@@ -5,6 +5,23 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## 0.31.0 - 2026-12-02
+
+- Multiplayer supports Deathmatch, Duelist, Steal the Beacon, Capture the Flag, and Strategic on the disc's matching
+  arenas. The port's UDP lobby supports LAN discovery, direct join, named games, up to ten players, team selection,
+  and public and team chat.
+- Match starts, shot replay, score updates, and final results recover from dropped packets. Match timers use elapsed
+  time, and the final scoreboard retains pilots who leave the results screen first.
+- Multiplayer supports radar and cockpit controls, grenade throws, ECM, and airborne roll in space. Strategic bases
+  provide repair and resupply and control turrets, tactical map access, and respawns.
+- Fixed the S21 elevator carrying riders, S22 VTOL patrols, weapon selection when an arm is destroyed, and two graphics
+  pipeline leaks on shutdown.
+- Validated 84 multiplayer mode and arena combinations, 30 simulated minutes per disc mission, 88 sanitizer checks,
+  442 network regression rounds, and 133 rendered matches.
+
+The port uses its own UDP protocol. Original matchmaking interoperability and lobby passwords, threat limits, and
+weapon restrictions remain open.
+
 ## 0.30.3 - 2026-11-30
 
 - Restored cockpit imaging, sniper zoom up to 16×, and the single-player simulation console.

@@ -40,6 +40,7 @@ public:
     bool read(const std::string& name, Bytes& out) const;          // by bare name or relative path
     bool exists(const std::string& name) const;
     std::string findLoose(const std::string& relPath) const;      // actual path or ""
+    std::vector<std::string> looseFiles(const std::string& directory, const std::string& ext) const;
     const PrjArchive& sim() const { return sim_; }
     const PrjArchive& shell() const { return shell_; }
 private:

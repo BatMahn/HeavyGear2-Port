@@ -163,12 +163,17 @@ bool Shell::init() {
 }
 
 void Shell::go(Scr s) {
+    if (scr_ == Scr::Multi && s != Scr::Multi) {
+        mpDiscovery_.stop();
+        if (app_.win) SDL_StopTextInput(app_.win);
+    }
     threatDlg_.clear();
     if (movie_.m && !movie_.fullscreen) stopMovie();
     if (app_.audioOk) app_.audio.flushDialog();
     ui_.clearOverrides();
     popup_ = Popup{};
     scr_ = s;
+    if (scr_ == Scr::Multi && app_.win) SDL_StartTextInput(app_.win);
     briefScroll_ = bioScroll_ = 0;
 }
 
@@ -1855,6 +1860,10 @@ void Shell::squad() {
 
 // ---------------------------------------------------------------- gear (chassis / variant)
 void Shell::gear() {
+    if (mode_ == Mode::Multi && net_.phase() == NetGame::Phase::Lobby && (!net_.poll() || net_.startReceived)) {
+        go(Scr::Multi);
+        return;
+    }
     background(kTrideoArt);
     Slot* s = &user_;
     if (mode_ == Mode::Instant || mode_ == Mode::Multi) {
@@ -2120,7 +2129,7 @@ void Shell::gear() {
             ui_.text["gear_threat.defensive_val"] = std::to_string(t.defensive);
             ui_.text["gear_threat.misc_val"] = std::to_string(t.misc);
             ui_.window("gear_threat");
-            if (msn_.threatMin > 0 && mode_ != Mode::Instant && t.total > msn_.threatMin) {  // over the mission's per-gear limit
+            if (msn_.threatMin > 0 && mode_ != Mode::Instant && mode_ != Mode::Multi && t.total > msn_.threatMin) {  // over the mission's per-gear limit
                 UiRect tr = ui_.rectOf("gear_threat");
                 TextStyle ws;
                 ws.size = 7, ws.color = 0xff6060ffu;
@@ -2133,6 +2142,7 @@ void Shell::gear() {
     if (ui_.clicked("low_accept_gear.btn") || ui_.clicked("back.back") || ui_.keyPressed(SDLK_ESCAPE)) {
         if (mode_ == Mode::Campaign && gearSlot_ == 0)
             if (CampaignPilot* p = pilot()) p->variant = slotVariantName(user_), p->refit = refitString(user_), p->restat = restatString(user_);
+        if (back_ == Scr::Multi) net_.setMyGear(mpGear());
         go(back_ == Scr::Instant ? Scr::Instant : back_ == Scr::Multi ? Scr::Multi : Scr::Briefing);
     }
 }
@@ -2201,7 +2211,8 @@ void Shell::debrief() {
     if (r.outcome == MissionResult::Error) {
         text = "The mission could not be loaded:\n" + r.error;
     } else if (mode_ == Mode::Multi) {
-        text = (won ? "You won the match.\n\n" : r.outcome == MissionResult::Aborted ? "You left the match.\n\n" : "Match over.\n\n") + mpScores_;
+        text = (won ? "You won the match.\n\n" : alt ? "The match was a draw.\n\n" :
+                r.outcome == MissionResult::Aborted ? "You left the match.\n\n" : "Match over.\n\n") + mpScores_;
     } else if (mode_ == Mode::Instant) {
         text = won ? "All enemy waves destroyed." : r.outcome == MissionResult::Aborted ? "Mission aborted." : "Your squad was defeated.";
     } else {
@@ -2261,6 +2272,7 @@ NetGear Shell::mpGear() const {
     GearChoice g = gearChoice(iaSquad_[0]);
     NetGear n;
     n.chassis = g.chassis, n.weapons = g.weapons, n.armor = g.armor, n.fireControl = g.fireControl;
+    n.hasSystems = g.hasSystems, n.sensors = g.sensors, n.maneuver = g.maneuver, n.perks = g.perks, n.flaws = g.flaws;
     return n;
 }
 
@@ -2268,6 +2280,31 @@ void Shell::multiplayer() {
     background(kTacticalArt);
     title("MULTIPLAYER");
     if (mpName_.empty()) mpName_ = pilot() ? pilot()->name : "Commander";
+    auto arenaMode = [](NetGame::Mode mode) -> uint32_t {
+        if (NetGame::isDuel(mode)) return Mission::Duelist;
+        if (mode == NetGame::Mode::Beacon) return Mission::Beacon;
+        if (mode == NetGame::Mode::CaptureFlag) return Mission::CaptureFlag;
+        if (mode == NetGame::Mode::Strategic) return Mission::Strategic;
+        return Mission::Deathmatch;
+    };
+    auto selectArena = [&] {
+        const uint32_t mask = arenaMode(mpMode_);
+        if (mpArena_ >= 0 && size_t(mpArena_) < mpArenas_.size() && (mpArenas_[size_t(mpArena_)].modes & mask)) return;
+        const auto first = std::find_if(mpArenas_.begin(), mpArenas_.end(), [&](const auto& a) { return a.modes & mask; });
+        mpArena_ = first == mpArenas_.end() ? -1 : int(first - mpArenas_.begin());
+    };
+    if (!mpArenasLoaded_) {
+        mpArenasLoaded_ = true;
+        for (const auto& path : app_.fs.looseFiles("mission", "ann")) {
+            Bytes bytes;
+            Mission mission;
+            if (!app_.fs.read(path, bytes) || !loadMission(bytes, mission) || mission.multiplayerModes == 0) continue;
+            std::string id = upper(basename(path));
+            id.resize(id.size() - 4);
+            mpArenas_.push_back({id, mission.title.empty() ? id : mission.title, mission.multiplayerModes});
+        }
+        selectArena();
+    }
     TextStyle st, hs, ss;
     st.size = 8, st.insetX = 6, st.vcenter = true;
     hs.font = "eub_____.ttf", hs.size = 8, hs.color = 0x4c8ef8ffu;
@@ -2284,13 +2321,14 @@ void Shell::multiplayer() {
         }
         return false;
     };
-    auto field = [&](const std::string& label, std::string& value, UiRect r, int id, bool enabled) {
+    auto field = [&](const std::string& label, std::string& value, UiRect r, int id, bool enabled, size_t maxLength = 40) {
         ui_.textBox(label, {r.x, r.y - 14, r.w, 12}, hs, hs.color);
         ui_.rect(r.x, r.y, r.w, r.h, 0x00081890u);
         ui_.frame(r.x, r.y, r.w, r.h, mpField_ == id && enabled ? 0x8cc8ffffu : 0x3a6eb0ffu);
         if (enabled && ui_.mouseReleased() && r.contains(ui_.mouseX(), ui_.mouseY())) mpField_ = id;
-        if (enabled) ui_.textField(value, r, st, 40, mpField_ == id);
-        else ui_.textBox(value, r, st, 0x8cc8ffffu);
+        if (enabled) return ui_.textField(value, r, st, maxLength, mpField_ == id);
+        ui_.textBox(value, r, st, 0x8cc8ffffu);
+        return false;
     };
     bool idle = net_.phase() == NetGame::Phase::Idle;
     if (!idle && !net_.poll()) {
@@ -2299,9 +2337,29 @@ void Shell::multiplayer() {
         net_.status = why;
     }
     idle = net_.phase() == NetGame::Phase::Idle;
+    auto configureHost = [&] {
+        if (!net_.isHost()) return;
+        net_.mode = mpMode_;
+        net_.setCapacity(mpPlayerLimit_);
+        net_.setGameName(mpGameName_);
+        if (mpArena_ >= 0) net_.arena = mpArenas_[size_t(mpArena_)].id;
+        net_.fragLimit = mpFrags_;
+        net_.timeLimit = 60 * (mpMode_ == NetGame::Mode::DuelTimed ? mpDuelMinutes_ :
+                              NetGame::isDuel(mpMode_) ? mpSuddenDuelMinutes_ : mpMinutes_);
+        net_.beaconLimit = mpMode_ == NetGame::Mode::CaptureFlag ? mpFlagLimit_ : mpBeaconLimit_;
+        net_.captureLimit = mpCaptureLimit_;
+        net_.livesLimit = mpLivesLimit_;
+        net_.friendlyFire = mpFriendlyFire_;
+    };
     // left: who you are and where to connect
     field("PILOT NAME", mpName_, {40, 90, 220, 18}, 0, idle);
     field("HOST ADDRESS (JOIN)", mpAddr_, {40, 135, 220, 18}, 1, idle);
+    if (idle || net_.isHost()) field("GAME NAME", mpGameName_, {300, 58, 220, 18}, 3, true);
+    else {
+        std::string title = net_.gameName();
+        if (title.empty() && !net_.players().empty()) title = net_.players().front().name;
+        field("GAME NAME", title, {300, 58, 220, 18}, 3, false);
+    }
     {
         Slot& me = iaSquad_[0];
         ui_.textBox("YOUR GEAR", {40, 168, 220, 12}, hs, hs.color);
@@ -2309,56 +2367,148 @@ void Shell::multiplayer() {
         std::string g = slotChassisName(me) + " / " + slotVariantName(me);
         if (slotThreat(me, t)) g += "  (threat " + std::to_string(t.total) + ")";
         ui_.textBox(g, {40, 182, 220, 14}, st, 0x8cc8ffffu);
-        if (button("MODIFY GEAR", {40, 200, 140, 18}, idle)) gearSlot_ = 0, gearNotesScroll_ = 0, back_ = Scr::Multi, go(Scr::Gear);
+        if (button("MODIFY GEAR", {40, 200, 140, 18}, idle || net_.phase() == NetGame::Phase::Lobby))
+            gearSlot_ = 0, gearNotesScroll_ = 0, back_ = Scr::Multi, go(Scr::Gear);
     }
     if (idle) {
-        if (button("HOST GAME", {40, 240, 140, 20})) {
-            if (net_.host(mpName_, mpGear())) {
-                if (!data_.iaMaps.empty()) net_.arena = data_.iaMaps[size_t(std::clamp(mpArena_, 0, int(data_.iaMaps.size()) - 1))];
-                net_.fragLimit = mpFrags_, net_.timeLimit = mpMinutes_ * 60;
+        if (button("HOST GAME", {40, 240, 140, 20}, mpArena_ >= 0)) {
+            mpDiscovery_.stop();
+            if (net_.host(mpName_, mpGear())) configureHost();
+        }
+        if (button("JOIN GAME", {40, 266, 140, 20})) {
+            mpDiscovery_.stop();
+            net_.join(mpAddr_, mpName_, mpGear());
+        }
+        mpDiscovery_.poll();
+        const UiRect lanButton{40, 300, 220, 20};
+        const auto& games = mpDiscovery_.games();
+        const bool scanning = mpDiscovery_.active();
+        const std::string label = !scanning ? "FIND LAN GAMES" : games.empty() ? "SEARCHING FOR LAN GAMES" :
+                                  "LAN GAMES (" + std::to_string(games.size()) + ")";
+        if (button(label, lanButton, !scanning || !games.empty())) {
+            if (!scanning) {
+                if (!mpDiscovery_.start()) net_.status = "Could not search for LAN games.";
+            } else {
+                popup_ = Popup{};
+                popup_.id = "mplan", popup_.anchor = lanButton, popup_.open = true;
+                mpLanAddresses_.clear();
+                for (const auto& game : games) {
+                    popup_.items.push_back(game.name + " / " + game.arena + "  " + std::to_string(game.players) + "/" +
+                                           std::to_string(game.capacity));
+                    mpLanAddresses_.push_back(game.address);
+                }
             }
         }
-        if (button("JOIN GAME", {40, 266, 140, 20})) net_.join(mpAddr_, mpName_, mpGear());
+        if (popup_.id == "mplan" && popup_.picked >= 0 && size_t(popup_.picked) < mpLanAddresses_.size()) {
+            mpAddr_ = mpLanAddresses_[size_t(popup_.picked)];
+            net_.status = "Host selected. Choose Join Game.";
+            popup_ = Popup{};
+        }
     } else if (button("LEAVE", {40, 240, 140, 20})) {
         net_.stop();
         net_.status = "Left the game.";
+        mpChatDraft_.clear();
     }
     // match settings (the host's; joined players see them)
     {
         float x = 300, y = 90;
         ui_.textBox("ARENA", {x, y - 14, 200, 12}, hs, hs.color);
+        const bool canSet = idle || net_.isHost();
         int arena = mpArena_;
-        if (!net_.isHost() && !idle)
-            for (size_t i = 0; i < data_.iaMaps.size(); i++)
-                if (data_.iaMaps[i] == net_.arena) arena = int(i);
-        std::string an = arena >= 0 && size_t(arena) < data_.iaNames.size() ? data_.iaNames[size_t(arena)] : net_.arena;
-        UiRect ar{x, y, 220, 18};
-        bool canSet = idle || net_.isHost();
-        if (button(an, ar, canSet) && !data_.iaMaps.empty()) {
+        if (!canSet) {
+            const auto selected = std::find_if(mpArenas_.begin(), mpArenas_.end(), [&](const auto& a) { return a.id == upper(net_.arena); });
+            arena = selected == mpArenas_.end() ? -1 : int(selected - mpArenas_.begin());
+        }
+        const std::string arenaName = arena >= 0 ? mpArenas_[size_t(arena)].name : canSet ? "NO ARENAS" : net_.arena;
+        const auto matchMode = canSet ? mpMode_ : net_.mode;
+        const bool objectiveMode = NetGame::hasFlags(matchMode);
+        const bool ctfMode = matchMode == NetGame::Mode::CaptureFlag;
+        const bool strategicMode = matchMode == NetGame::Mode::Strategic;
+        const bool teamMode = ctfMode || strategicMode;
+        const UiRect ar{x, y, 220, 18};
+        if (button(arenaName, ar, canSet && arena >= 0)) {
             popup_ = Popup{};
-            popup_.id = "mparena", popup_.anchor = ar, popup_.open = true, popup_.sel = arena;
-            for (size_t i = 0; i < data_.iaMaps.size(); i++) popup_.items.push_back(i < data_.iaNames.size() ? data_.iaNames[i] : data_.iaMaps[i]);
+            popup_.id = "mparena", popup_.anchor = ar, popup_.open = true;
+            mpArenaChoices_.clear();
+            const uint32_t mask = arenaMode(matchMode);
+            for (size_t i = 0; i < mpArenas_.size(); ++i) {
+                if (!(mpArenas_[i].modes & mask)) continue;
+                if (int(i) == arena) popup_.sel = int(mpArenaChoices_.size());
+                mpArenaChoices_.push_back(int(i));
+                popup_.items.push_back(mpArenas_[i].name);
+            }
         }
         if (popup_.picked >= 0 && popup_.id == "mparena") {
-            mpArena_ = popup_.picked;
-            if (net_.isHost()) net_.arena = data_.iaMaps[size_t(mpArena_)];
+            mpArena_ = mpArenaChoices_[size_t(popup_.picked)];
+            configureHost();
             popup_ = Popup{};
         }
+        if (button(NetGame::modeName(matchMode), {x, y + 72, 220, 18}, canSet)) {
+            mpMode_ = NetGame::Mode((int(mpMode_) + 1) % (int(NetGame::Mode::Strategic) + 1));
+            selectArena();
+            configureHost();
+        }
         char b[64];
-        int frags = net_.isHost() || idle ? mpFrags_ : net_.fragLimit, mins = net_.isHost() || idle ? mpMinutes_ : net_.timeLimit / 60;
-        snprintf(b, sizeof b, "FRAG LIMIT: %d", frags);
-        ui_.textBox(b, {x, y + 26, 140, 18}, st, 0x8cc8ffffu);
-        snprintf(b, sizeof b, "TIME LIMIT: %d MIN", mins);
+        int& setupMinutes = matchMode == NetGame::Mode::DuelTimed ? mpDuelMinutes_ :
+                            NetGame::isDuel(matchMode) ? mpSuddenDuelMinutes_ : mpMinutes_;
+        const int frags = canSet ? mpFrags_ : net_.fragLimit, mins = canSet ? setupMinutes : net_.timeLimit / 60;
+        if (!NetGame::isDuel(matchMode)) {
+            const int seats = canSet ? mpPlayerLimit_ : net_.capacity();
+            ui_.textBox("MAX PLAYERS " + std::to_string(seats), {x + 206, y + 26, 100, 18}, st, 0x8cc8ffffu);
+            const int minimum = std::max(2, int(net_.players().size()));
+            if (button("-", {x + 213, y + 48, 20, 18}, canSet && seats > minimum)) --mpPlayerLimit_;
+            if (button("+", {x + 237, y + 48, 20, 18}, canSet && seats < NetGame::kMaxPlayers)) ++mpPlayerLimit_;
+        }
+        if (!NetGame::isDuel(matchMode) && !ctfMode) {
+            snprintf(b, sizeof b, "KILL LIMIT: %s", frags == 0 ? "UNLIMITED" : std::to_string(frags).c_str());
+            ui_.textBox(b, {x, y + 26, 140, 18}, st, 0x8cc8ffffu);
+        }
+        if (ctfMode) {
+            const int captures = canSet ? mpCaptureLimit_ : net_.captureLimit;
+            ui_.textBox("CAPTURE LIMIT: " + (captures > 0 ? std::to_string(captures) : "UNLIMITED"), {x, y + 26, 140, 18}, st, 0x8cc8ffffu);
+        }
+        snprintf(b, sizeof b, "TIME LIMIT: %s", mins == 0 ? "UNLIMITED" : (std::to_string(mins) + " MIN").c_str());
         ui_.textBox(b, {x, y + 48, 140, 18}, st, 0x8cc8ffffu);
+        int& setupScore = ctfMode ? mpFlagLimit_ : mpBeaconLimit_;
+        if (objectiveMode) {
+            const int limit = canSet ? setupScore : net_.beaconLimit;
+            ui_.textBox("WINNING SCORE: " + std::to_string(limit), {x, y + 94, 140, 18}, st, 0x8cc8ffffu);
+        }
+        if (strategicMode) {
+            const int lives = canSet ? mpLivesLimit_ : net_.livesLimit;
+            ui_.textBox("LIVES: " + (lives > 0 ? std::to_string(lives) : "UNLIMITED"), {x, y + 94, 140, 18}, st, 0x8cc8ffffu);
+        }
+        if (teamMode) {
+            const bool friendly = canSet ? mpFriendlyFire_ : net_.friendlyFire;
+            if (button(friendly ? "FRIENDLY FIRE ON" : "FRIENDLY FIRE OFF", {x + 220, y + 94, 85, 18}, canSet)) mpFriendlyFire_ = !mpFriendlyFire_;
+            if (!idle) {
+                const int preferred = net_.preferredTeam();
+                const std::string choice = preferred < 0 ? "TEAM AUTO" : "TEAM " + std::to_string(preferred + 1);
+                if (button(choice, {40, 266, 140, 20}, net_.myId() >= 0)) net_.setPreferredTeam(preferred == 1 ? -1 : preferred + 1);
+            }
+        }
         if (canSet) {
-            if (button("-", {x + 150, y + 26, 20, 18})) mpFrags_ = std::max(1, mpFrags_ - 1);
-            if (button("+", {x + 174, y + 26, 20, 18})) mpFrags_ = std::min(50, mpFrags_ + 1);
-            if (button("-", {x + 150, y + 48, 20, 18})) mpMinutes_ = std::max(1, mpMinutes_ - 1);
-            if (button("+", {x + 174, y + 48, 20, 18})) mpMinutes_ = std::min(60, mpMinutes_ + 1);
-            if (net_.isHost()) net_.fragLimit = mpFrags_, net_.timeLimit = mpMinutes_ * 60;
+            if (!NetGame::isDuel(matchMode)) {
+                int& limit = ctfMode ? mpCaptureLimit_ : mpFrags_;
+                if (button("-", {x + 150, y + 26, 20, 18})) limit = std::max(0, limit - 1);
+                if (button("+", {x + 174, y + 26, 20, 18})) limit = std::min(20, limit + 1);
+            }
+            const int minMinutes = matchMode == NetGame::Mode::DuelTimed ? 5 : 0;
+            if (button("-", {x + 150, y + 48, 20, 18})) setupMinutes = std::max(minMinutes, setupMinutes - 5);
+            if (button("+", {x + 174, y + 48, 20, 18})) setupMinutes = std::min(30, setupMinutes + 5);
+            if (objectiveMode) {
+                const int step = ctfMode ? 25 : 5;
+                if (button("-", {x + 150, y + 94, 20, 18})) setupScore = std::max(step, setupScore - step);
+                if (button("+", {x + 174, y + 94, 20, 18})) setupScore = std::min(ctfMode ? 1000 : 100, setupScore + step);
+            }
+            if (strategicMode) {
+                if (button("-", {x + 150, y + 94, 20, 18})) mpLivesLimit_ = std::max(0, mpLivesLimit_ - 1);
+                if (button("+", {x + 174, y + 94, 20, 18})) mpLivesLimit_ = std::min(10, mpLivesLimit_ + 1);
+            }
+            configureHost();
         }
         // players
-        y += 86;
+        y += objectiveMode || strategicMode ? 116 : 104;
         ui_.textBox("PLAYERS", {x, y, 200, 12}, hs, hs.color);
         y += 16;
         ui_.rect(x, y, 300, 140, 0x00081870u);
@@ -2366,29 +2516,49 @@ void Shell::multiplayer() {
         float py = y + 4;
         for (auto& p : net_.players()) {
             std::string chn = p.gear.chassis >= 0 && size_t(p.gear.chassis) < data_.chassis.size() ? data_.chassis[size_t(p.gear.chassis)].name : "?";
-            ui_.textBox((p.id == 0 ? "[HOST] " : "") + p.name + "  -  " + chn, {x + 4, py, 292, 15}, st,
+            std::string team;
+            if (teamMode && p.team >= 0) team = "T" + std::to_string(p.team + 1) + "  ";
+            ui_.textBox(team + (p.id == 0 ? "[HOST] " : "") + p.name + "  -  " + chn, {x + 4, py, 292, 13}, st,
                         p.id == net_.myId() ? 0xffffffffu : 0x8cc8ffffu);
-            py += 16;
+            py += 13;
         }
         if (net_.players().empty()) ui_.textBox(idle ? "Host a game, or join one by address." : "Waiting...", {x + 4, py, 292, 15}, st, 0x6080a0ffu);
         ui_.textBox(net_.status, {x, y + 146, 300, 40}, ss, ss.color);
-        ui_.textBox("The port's own network game: players need the same game data. The host relays everything on UDP port "
-                    "47250 (forward it for play over the internet).",
-                    {40, 300, 230, 80}, ss, 0x6080a0ffu);
+        if (!idle && net_.phase() == NetGame::Phase::Lobby) {
+            if (teamMode && button(mpTeamChat_ ? "CHAT TO TEAM" : "CHAT TO ALL", {40, 288, 140, 16})) mpTeamChat_ = !mpTeamChat_;
+            const auto& chat = net_.chat();
+            const size_t first = chat.size() > 4 ? chat.size() - 4 : 0;
+            float lineY = 309;
+            for (size_t i = first; i < chat.size(); ++i, lineY += 14) {
+                const auto& message = chat[i];
+                ui_.textBox((message.team ? "[Team] " : "") + message.name + "  " + message.text,
+                            {40, lineY, 230, 14}, st, message.team ? 0x8aefa1ffu : 0x8cc8ffffu);
+            }
+            const bool canChat = net_.myId() >= 0;
+            const bool enter = field("LOBBY CHAT", mpChatDraft_, {40, 386, 170, 18}, 2, canChat, 120);
+            if ((button("SEND", {216, 386, 52, 18}, canChat) || enter) && net_.sendChat(mpChatDraft_, teamMode && mpTeamChat_))
+                mpChatDraft_.clear();
+        }
     }
-    if (net_.isHost() && button("START MATCH", {460, 420, 150, 24}, net_.players().size() >= 2)) net_.start();
+    if (net_.isHost() && button("START MATCH", {460, 420, 150, 24}, mpArena_ >= 0 && net_.players().size() >= 2 && net_.canStart())) net_.start();
     if (button("BACK", {30, 420, 120, 24}) || (ui_.keyPressed(SDLK_ESCAPE) && !popup_.open)) {
         net_.stop();
         mode_ = Mode::Campaign;
         go(Scr::Main);
         return;
     }
-    if (ui_.keyPressed(SDLK_TAB)) mpField_ = 1 - mpField_;
+    if (ui_.keyPressed(SDLK_TAB)) mpField_ = idle ? (mpField_ == 0 ? 1 : mpField_ == 1 ? 3 : 0) :
+                                                       net_.isHost() && mpField_ == 2 ? 3 : 2;
     if (net_.startReceived && net_.phase() == NetGame::Phase::Playing) {
         MissionSetup setup;
         setup.mission = net_.arena;
-        setup.player = gearChoice(iaSquad_[0]);
+        if (const NetPlayer* self = net_.player(net_.myId())) {
+            const NetGear& gear = self->gear;
+            setup.player = {gear.chassis, gear.weapons, gear.armor, gear.fireControl, gear.hasSystems,
+                            gear.sensors, gear.maneuver, gear.perks, gear.flaws};
+        }
         setup.net = &net_;
+        if (app_.win) SDL_StopTextInput(app_.win);
         ui_.end();
         int firstTex = app_.r.textureCount();
         SDL_Log("network match on %s with %zu players", setup.mission.c_str(), net_.players().size());
@@ -2398,8 +2568,23 @@ void Shell::multiplayer() {
         haveResult_ = true;
         std::string scores;
         std::vector<NetPlayer> ps = net_.players();
-        std::sort(ps.begin(), ps.end(), [](const NetPlayer& a, const NetPlayer& b) { return a.kills > b.kills; });
-        for (auto& p : ps) scores += p.name + ": " + std::to_string(p.kills) + " kills, " + std::to_string(p.deaths) + " deaths\n";
+        const bool ctfMode = net_.mode == NetGame::Mode::CaptureFlag;
+        const bool objectiveMode = NetGame::hasFlags(net_.mode);
+        if (ctfMode) {
+            for (int team = 0; team < 2; ++team)
+                scores += "Team " + std::to_string(team + 1) + ": " + std::to_string(net_.teamScore(team)) + " points, " +
+                          std::to_string(net_.teamCaptures(team)) + " captures\n";
+        }
+        std::stable_sort(ps.begin(), ps.end(), [&](const NetPlayer& a, const NetPlayer& b) {
+            return objectiveMode ? a.beaconScore > b.beaconScore : a.kills > b.kills;
+        });
+        for (auto& p : ps) {
+            if (NetGame::hasTeams(net_.mode)) scores += "T" + std::to_string(p.team + 1) + "  ";
+            scores += p.name + ": " + std::to_string(p.kills) + " kills, " + std::to_string(p.deaths) + " deaths";
+            scores += ", " + std::to_string(p.hits) + "/" + std::to_string(p.shots) + " hits/shots";
+            if (objectiveMode) scores += ", " + std::to_string(p.beaconScore) + (ctfMode ? " flag points" : " beacon points");
+            scores += "\n";
+        }
         mpScores_ = scores;
         net_.stop();
         net_.status = "Match over.";
