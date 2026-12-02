@@ -7,20 +7,49 @@ included: you need your own copy of Heavy Gear II (see the README's "Setting up 
 
 ## 0.31.0 - 2026-12-02
 
-- Multiplayer supports Deathmatch, Duelist, Steal the Beacon, Capture the Flag, and Strategic on the disc's matching
-  arenas. The port's UDP lobby supports LAN discovery, direct join, named games, up to ten players, team selection,
-  and public and team chat.
-- Match starts, shot replay, score updates, and final results recover from dropped packets. Match timers use elapsed
-  time, and the final scoreboard retains pilots who leave the results screen first.
-- Multiplayer supports radar and cockpit controls, grenade throws, ECM, and airborne roll in space. Strategic bases
-  provide repair and resupply and control turrets, tactical map access, and respawns.
-- Fixed the S21 elevator carrying riders, S22 VTOL patrols, weapon selection when an arm is destroyed, and two graphics
-  pipeline leaks on shutdown.
-- Validated 84 multiplayer mode and arena combinations, 30 simulated minutes per disc mission, 88 sanitizer checks,
-  442 network regression rounds, and 133 rendered matches.
+### Multiplayer rules and lobbies
+
+- The arena picker follows the retail disc's mode flags for Deathmatch, Duelist, Steal the Beacon, Capture the Flag,
+  and Strategic. Duelist supports Death, Time Limit, and First Critical. In First Critical, a hostile medium or heavy
+  hit can decide the round while the targeted gear is still alive.
+- Steal the Beacon awards points for holding the beacon and for carrier kills. Capture the Flag requires the team's
+  own flag to be home for a capture, scores friendly returns, and drops airborne flags onto the terrain.
+- In Strategic, friendly ammo dumps and repair bays service gears at the marked approach point. Destroying HQ disables
+  its turrets, losing communications removes tactical map access, and losing the base prevents respawns.
+- The host can name a game, set a limit of up to ten players, and advertise it in the LAN browser. Direct join reports
+  full lobbies and matches in progress. Team modes support automatic or manual assignment and keep teams fixed once
+  play starts. Public and team chat work in the lobby and in matches.
+- The lobby synchronizes custom loadouts and gear systems. A pilot can finish joining while the Gear Lab is open.
+  Starting positions use the disc's authored spawn points, and respawns avoid occupied and hazardous spots.
+
+### Combat, timing, and stability
+
+- Lost start and end messages are retried. Recent shot data lets clients recover dropped fire packets without replaying
+  a shot twice. Death reports and score snapshots recover independently. Match limits follow elapsed time during a
+  stalled frame, and pilots who leave the results screen early stay on the final scoreboard.
+- Multiplayer now supports radar zoom and contacts, cockpit imaging, sniper zoom, HUD controls, grenade selection and
+  throws, ECM, and airborne roll. Remote pilots see gear orientation, jamming, and the weapon that actually fired.
+- Arm loss keeps the surviving weapon and grenade selections valid. A repair bay restores the lost mount. The renderer
+  releases both overlay pipelines on shutdown.
+- S21 riders follow the elevator through its full travel and detach when contact ends. S22 VTOL reinforcements retain
+  their authored altitude and fly the rooftop patrol path.
+
+### Verification
+
+- Parsed 2,512 disc assets and read 223 stock variants across 70 chassis. Ran all 84 disc missions for 54,000 frames each
+  (30 simulated minutes per mission) and completed 84 script sweeps with zero calls to unbound functions on those runs.
+- Ran all 84 supported multiplayer mode and arena combinations. Live tests covered flag pickup, drop, return and capture,
+  Strategic repair, resupply and base loss, and the First Critical damage threshold.
+- Completed a five-minute, ten-pilot Deathmatch with identical final scoreboards and 2,185 shots sent. Both hour-long
+  duels ended with matching results. Deathmatch also exchanged movement and fire with v0.30.3 in both host roles.
+- Completed 442 packet-loss regression rounds and 133 rendered matches. A separate test dropped every direct fire packet
+  in both directions and recovered all 190 shots through state updates. Verified weapon IDs across all 200 named records
+  and bare hands, team-only chat delivery, and 40 gear updates over two seconds with the host's pause menu open.
+- Passed 88 AddressSanitizer and UndefinedBehaviorSanitizer checks, the UDP suite under ThreadSanitizer, and renderer
+  shutdown tests under LeakSanitizer. Verified pilot registration, launch, debrief, and campaign advancement from S2J to S1J.
 
 The port uses its own UDP protocol. Original matchmaking interoperability and lobby passwords, threat limits, and
-weapon restrictions remain open.
+weapon restrictions remain open. A side-by-side playthrough of the retail Windows executable remains unverified.
 
 ## 0.30.3 - 2026-11-30
 
