@@ -5,6 +5,63 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## 0.32.0 - 2026-12-02
+
+### Single-player missions
+
+- The Training menu uses the seven missions listed on the retail disc. Historical missions show their original titles
+  and start with the Commander in a Hunter and the stock service-gear squad.
+- New campaign pilots start with the Dark Warrior selected in registration.
+- Campaign and Historical briefings show the selected gear and squad threat alongside the mission limits. Campaign
+  debriefings display accuracy to two decimal places and count the user as a casualty if their gear is destroyed.
+- Ground missions use the first clear team spawn and its authored heading. Movement Systems opens 471 m from NAV1
+  with passive radar set to 300 m. Space uses the pilot position authored for the level.
+- Scenery and collisions use the disc's placed orientations. The walls in Offensive Systems now form the open
+  approach to NAV1 instead of crossing it.
+- The Offensive Systems drones keep their authored unarmed loadout. Its radar lesson reads the player's actual
+  sensor mode and advances after the player activates radar.
+- Stock loadouts use the measured variant ammunition for nine weapon categories. Defection's Dark Warrior starts
+  with 640 gatling-laser rounds and 193 medium rockets. Instant Action's standard Dark Cheetah starts with 800
+  light-autocannon rounds, 332 light rockets, and three heavy hand grenades.
+- Wheeled vehicles now move along their scripted paths even if their animations have no stride. An unarmed Jeep with
+  no authored movement rating uses the original default. The St. Vincent's War convoy can reach the wreck, load the
+  medical supplies, and return to the drop ship.
+- Scripted brake orders cancel active orders and hold AI fire. Calesto now waits in Defection, preventing the
+  alternate ending from firing before the player reaches the objectives.
+- Scripted cameras broadcast their completion and skip signals to the mission and all units. The compound cutscene
+  in Defection can hand control back to the pilot.
+- Training and Historical debriefings show the mission narrative. Continue takes the player to the mission list,
+  with the first mission selected in Historical.
+- Instant Action starts in Old Carlsbad with a Dark Cheetah on each side and one wave. The setup shows gear and
+  squad threat, displays full arena names, and saves the arena, waves, roster, and gear choices between sessions.
+  Spawn points vary between launches and use their authored heading. A defeat returns directly to the setup screen.
+
+### Cockpit, navigation, and movement
+
+- Single-player cockpit view follows the aim while the chassis holds its heading. It shows the equipped handheld
+  weapon and a heading strip. Chase view hides the cockpit instruments. The Goals overlay stays visible during
+  movement and combat, with objective statuses clear of the radar.
+- The tactical map places west on the left and uses the same coordinates when panning or placing waypoints. On the
+  ground in single-player, it draws the terrain and static obstacles directly from the mission.
+- Jump takeoff completes if the gear steps off a platform during its wind-up. Ground contact and the jump timer now
+  preserve thrust across the last physics step. All six Movement Systems jumps were cleared in the live port.
+- Free flight supports pitch as well as roll. Thrusters apply force along the gear's current axes, and turning
+  preserves its existing momentum. Space scenes omit the ground water plane.
+
+### Verification
+
+- Compared the port with the Windows disc build under Proton. Both completed St. Vincent's War and reached the
+  same defeat debrief in Baja City. Both crossed six platform gaps in Movement Systems, advanced through the
+  guided-weapon lesson in Offensive Systems, and destroyed Defection's first structure.
+- The port reached Defection's compound cutscene in live play. A regression using the disc scripts verified that
+  finishing or skipping the cutscene restores control. The port also reached the entry port in Space training
+  and restored an edited Instant Action setup after restarting.
+- Parsed 2,512 disc assets, rendered all 84 missions after a short simulation, and swept the mission scripts for
+  30 simulated minutes each with zero unbound calls. All 14 multiplayer loopback regressions passed.
+
+Full single-player parity remains unverified. Coverage is partial for the campaign, the later training exercises,
+and Instant Action combat balance.
+
 ## 0.31.0 - 2026-12-02
 
 ### Multiplayer rules and lobbies

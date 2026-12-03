@@ -57,7 +57,7 @@ bool parseGearDef(const uint8_t* p, size_t n, GearDef& g) {
                         case 0x92: g.armor = b.i32(); break;
                         case 0x93: g.size = b.i32(); break;
                         case 0x94: g.maneuverability = b.i32(); break;
-                        case 0x95: g.movement1 = b.i32(); break;
+                        case 0x95: g.movement1 = b.i32(), g.hasMovement1 = true; break;
                         case 0x96: g.movement2 = b.i32(); break;
                         case 0x97: g.maxWalkSpeed = b.f32(); break;
                         case 0x98: g.maxRunSpeed = b.f32(); break;

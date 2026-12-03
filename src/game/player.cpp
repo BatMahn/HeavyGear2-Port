@@ -42,8 +42,14 @@ bool Player::initObject(const FileSystem& fs, Scene& scene, int index) {
     elevator_ = -1;
     pos_ = Vec3(float(o.pos[0]), float(o.pos[1]), float(o.pos[2]));
     yaw_ = float(o.rot[0]) * kDeg;
+    Vec3 back;
+    if (scene.objectAxis(index, 2, back) && std::hypot(back.x, back.z) > 1e-6f)
+        yaw_ = std::atan2(back.x, back.z);
     Bytes b;
     if (!def_.animScript.empty() && fs.read(def_.animScript, b)) parseEcy(b, ecy_);
+    // Jeeps such as the unarmed convoy trucks lack an authored Movement1. The original base constructor
+    // initializes it to eight (FUN_10049275), and the Jeep uses that value for its top speed (FUN_1006c827).
+    if (o.type == 0x4e && !def_.hasMovement1) def_.movement1 = 8;
     // FUN_10035460: vmax (+0x270) = Movement (+0xbf8) x 6 km/h; the walk / run boundary (+0x10b4) is MaxWalkSpeed,
     // or 0.35 vmax without one. On skates (FUN_10064700 / FUN_10063a10) vmax is the second Movement (+0xbfc) x 6 km/h.
     vmaxWalk_ = std::max(1.f, float(def_.movement1 * 6) * kKmh);
@@ -311,12 +317,14 @@ void Player::update(float dt, const PlayerInput& in) {
             else if (state_ == sProne_ && rolling && sCrawl_ >= 0) fire(kTrigWalk);
             else if (state_ == sCrawl_ && !rolling) fire(kTrigStop);
         }
-        // one-shot chains: take-off -> in the air (held until the feet are down again) -> landing -> run; skates
-        // going on -> skating, coming off -> walk
-        if (done) {
-            if (state_ == sJump_ || state_ == sJumpLand_) fire(kTrigJump);
-            else if (state_ == sJet_ || state_ == sJetLand_) fire(kTrigJets);
-            else if ((state_ == sJumpAir_ || state_ == sJetAir_) && thrust_ <= 0) fire(state_ == sJumpAir_ ? kTrigJump : kTrigJets);
+    }
+    // The ECY takeoff can finish after the gear crosses a ledge. Ground contact gates the landing animation.
+    if (ecy && done) {
+        if (state_ == sJump_) fire(kTrigJump);
+        else if (state_ == sJet_) fire(kTrigJets);
+        else if (!air_) {
+            if (state_ == sJumpLand_ || (state_ == sJumpAir_ && thrust_ <= 0)) fire(kTrigJump);
+            else if (state_ == sJetLand_ || (state_ == sJetAir_ && thrust_ <= 0)) fire(kTrigJets);
             else if (state_ == sSkateOn_ || state_ == sSkateOff_) fire(kTrigWheels);
         }
     }
@@ -372,25 +380,29 @@ void Player::update(float dt, const PlayerInput& in) {
         const float sdt = std::min(dt, 0.1f);
         const float k = (3.f + 0.25f * m) * sdt;
         const float side = in.strafe > 0.5f ? 2.f : in.strafe < -0.5f ? -2.f : 0.f;
+        Vec3 velocity = fwd * speed_ + right * strafe_ + Vec3(0, vy_, 0);
         if (biped) {
-            // FUN_1003c270 accelerates about the longitudinal axis at 0.2 x the turn gain.
-            // FUN_1003d390 damps that angular velocity at 5 per second.
-            rollRate_ += (0.2f * (25.f + 2.f * m) * in.roll - 5.f * rollRate_) * sdt;
+            // Forward and reverse pitch the gear in free flight. FUN_1003c270 uses 0.2 times the turn gain
+            // for pitch and roll, with angular damping applied by FUN_1003d390.
+            const float tiltGain = 0.2f * (25.f + 2.f * m);
+            pitchRate_ += (-tiltGain * thr - 5.f * pitchRate_) * sdt;
+            rollRate_ += (tiltGain * in.roll - 5.f * rollRate_) * sdt;
+            pitch_ = std::remainder(pitch_ + pitchRate_ * sdt, 360.f * kDeg);
             roll_ = std::remainder(roll_ + rollRate_ * sdt, 360.f * kDeg);
-            strafe_ += k * side * std::cos(roll_);
-            vy_ -= k * side * std::sin(roll_);
-        } else {
-            strafe_ += k * side;
         }
-        speed_ += k * in.thrust;
+        // Thrust is body-relative. Turning the gear does not rotate its existing world velocity.
+        velocity += bodyRotation().transformDir(Vec3(-side, 0, -in.thrust)) * k;
+        fwd = Vec3(-std::sin(yaw_), 0, -std::cos(yaw_));
+        right = Vec3(-std::cos(yaw_), 0, std::sin(yaw_));
+        speed_ = dot(velocity, fwd), strafe_ = dot(velocity, right), vy_ = velocity.y;
     }
     // jump thrust (FUN_1003af10 while +0x1070 > 0): 3.5 g up (+0x1060) and 0.2 of it forward, in the body's frame
     if (thrust_ > 0) {
-        float t = std::min(dt, thrust_);
-        thrust_ -= dt;
+        const float t = std::min(dt, 0.1f);
+        thrust_ -= t;
         vy_ += 3.5f * kGravity * t;
         speed_ += 0.7f * kGravity * t;
-        air_ = true;
+        // The contact check below releases the gear once it has lifted off. Drive still acts during takeoff.
     }
 
     // animation: advance the set, and on the ground let a locomotion cycle's root motion carry the body
@@ -400,8 +412,9 @@ void Player::update(float dt, const PlayerInput& in) {
         loop_ = true;
     }
     len = std::max(1, loop_ ? scene_->animCycle(object_, set_) : scene_->animLength(object_, set_));
-    bool cycle = !ecy ? set_ != 0
-                      : loop_ && !skating() && !air_ && state_ != sIdle_ && state_ != sKneel_ && state_ != sProne_;
+    // Wheeled and hovering bodies get their motion from velocity. Their animation has no stride to apply.
+    bool cycle = biped && (!ecy ? set_ != 0
+                               : loop_ && !skating() && !air_ && state_ != sIdle_ && state_ != sKneel_ && state_ != sProne_);
 
     int shown = set_;
     Vec3 travel;  // model-space root motion this step
@@ -472,7 +485,8 @@ void Player::update(float dt, const PlayerInput& in) {
             if (vy_ < 0) impact_ = std::max(impact_, -vy_);  // FUN_1003cc30: the hard-landing test (Combat::hardLanding)
             pos_.y = ground, vy_ = std::max(0.f, vy_), air_ = false;
             if (space) {
-                rollRate_ = 0.f;
+                pitchRate_ = rollRate_ = 0.f;
+                pitch_ *= std::exp(-8.f * dt);
                 roll_ *= std::exp(-8.f * dt);
             }
             if (landed) {

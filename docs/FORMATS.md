@@ -70,6 +70,8 @@ World transform = local × parent (row vectors). Y is up. Verified on all 1029 m
 - `0x3e` Object_Name STR · `0xa1` Script_File STR · `0x14f` WalkableGraph STR (a `.grx` hull graph, see the pathfinder)
 - `0x3c` Object_definition_file: `'{' u32 objectClass (0x46 Regular .. 0x164) u32 defIndex (into table n2) u32 team (99 No_Team, 100.. Team_1..) ['}' if team]`
 - `0x3d` Object_World_State: `'{' f64 x,y,z; f64 rot[3] (degrees, yaw first); u32 tok; if tok == 0x42: f64 quat[4]; '}'`
+  The WXYZ quaternion supplies the placed rotation when present. The Euler angles can retain an older editor pose.
+  T03's walls and single-player team spawn headings use the same normalized rotation matrix.
 - `0x43` Light_Information: `'{' u32[3] f32[7] u32[3] '}'`
 Definition blocks (table n2) are compiled definition files; geometry names inside may carry a leading `@` (shared geometry) which is stripped when loading.
 Top-level tokens after objects: `0xd2` Surfaces, `0xcb`, `0x12a` FountainSystem (not yet parsed).
@@ -514,8 +516,10 @@ disabled (+0x2b4), destroyed.
 
 ## Threat value (0.12, `FUN_100bf7bf`)
 - `.VAR` record (`FUN_100c5420`): chassis, variant, u32, u32, 7 × weapon slot `{u8 used, u32 hardpoint, u32
-  WPNTABLE id, u32 class, STR .WPN, f32 rounds}`, then 7 × i32 stats (+0xf4 sensors, fire control, armour, size,
+  WPNTABLE id, u32 class, STR .WPN, f32 ammo quantity}`, then 7 × i32 stats (+0xf4 sensors, fire control, armour, size,
   manoeuvre, movement 1, movement 2), u32 perk bits (+0x110), u32 perk/flaw bits (+0x114), 11 × i32 perk ids.
+  Shell code at `0x1006f3e4` scales the quantity by the weapon's integer factor and rounds to a whole count. Confirmed
+  from live stock loadouts, the Dark Warrior's 160 laser and 96.667 rocket units give 640 and 193 rounds.
 - `WPNTABLE`: 90 × `{u32 id, STR name, i32 base cost, f32 cost per round, i32, u32}`. `PERKSTBL`: `{u32 id, STR name,
   STR expression}`; expressions are postfix (`FUN_100e1017`, tokens at 0x101d4d30) over R (rating), H_Range, Size,
   Crew, Passenger, Limited, WpnCount with `+ * -`, `RndDown`/`RndUp` (truncate) and `a b c if`. `TGTMLTBL`
@@ -1003,6 +1007,8 @@ checks the stored planes against the polygons' winding (559 models: 10 planes di
   `DAT_101fce48`. Each frame `FUN_10093490` raises `+0x14` (end signal) once when the current camera finishes, then
   clears both (`FUN_1007c4e0`); the camera stays the view. `FUN_10092ff0` switching from one camera object to another
   raises its `+0x14` if finished, else `+0x18` (interrupted). A missing path / unit raises `-8` at once.
+  All three use `FUN_100bc7e0(signal, 0)`, the same world broadcast as `WorldSignal`. Defection's compound camera
+  starts in the player's unit script and restores control in the mission script.
   So `ControlCamera(path, ..., unit, endSig = -0xc, skipSig = -8, time = -4)`; S1J's end handler (signal 37) does
   `ControlCamera(); SetUserControl(1); SetCinematicControl(0)`, its skip handler (38) only restores control.
 
@@ -1206,8 +1212,9 @@ no gravity term at all; while a ground contact (+0xfe0) is within 1.1 and the ti
 × the command +0x1030 / +0x1040 in the body frame, which `FUN_10063a10` sets every frame in space: +0x1040 = +1 with
 Throttle Increase, −1 with Decrease, else 0 (in space these keys leave the throttle setting +0x1b18 alone), then
 + the setting in forward mode (+0x1b1c) or − it in reverse; the sidestep axis ±2 sideways. The port's old 0.35 g is gone.
-Roll Left / Right writes −1 / +1 at +0x1058 (`FUN_10063a10`). Off the hull, `FUN_1003c270` multiplies it by 0.2
-times the turn gain (+0xf50) for longitudinal torque. `FUN_1003d390` damps longitudinal angular velocity at 5 s⁻¹.
+Roll Left / Right writes −1 / +1 at +0x1058 (`FUN_10063a10`). Off the hull, `FUN_1003c270` uses 0.2 times the
+turn gain (+0xf50) for pitch and roll torque. Forward pitches down and reverse pitches up at half command strength.
+`FUN_1003d390` damps angular velocity. The thrusters rotate with the gear while its existing velocity remains in world space.
 The space flag itself comes from the mission's briefing record (`.MSN`, the u32 after the pilot-required list): S06,
 S30, S35, S37 and T06 have it (T10 "Space Tactical" does not). The port's `--mission` now reads the same record.
 
@@ -1292,7 +1299,9 @@ in the original; the port now registers every one with its definition's armour a
 kill for objects the AI didn't take.
 Jump (`FUN_10064d20` states 13 / 16): thrust timer +0x1070 = 0.45 s (+0x1068) × 0.5 for Jump, the whole 0.45 s for
 Jump Jets (with the JUMP_JET effect, `FUN_10065b00(0)`); while it runs a force (0, 3.5 g, −0.7 g) in the body frame
-(+0x1060 = 3.5): 70 up, 14 forward.
+(+0x1060 = 3.5): 70 up, 14 forward. The force applies for the full physics step when the timer was positive at its
+start. The normal ground-contact check clears +0xf78 after the gear lifts, so running drive continues in early takeoff.
+Completing an accepted takeoff animation starts thrust even if the gear has already crossed the edge of its platform.
 
 **Criticals, gears** (`FUN_10063460` vtable +0x8c → `FUN_100618a0` → `FUN_10062430`). Damage word = D << 14 | flags;
 the low nibble is the hit direction (`FUN_100f3630`: within 60° of the fore-aft axis 1 / 2, else sides 8 / 4).
@@ -1473,9 +1482,10 @@ unit or structure inside the radius the same damage word, delayed by distance / 
   anything else sets it. Center Torso zeroes both. The current weapon gets +0x1f0 / +0x1f4 = X / Y and the angles
   +0x1e8 = 30 X and +0x1ec = −20 Y degrees (each clamped to ±30 / ±20, also fed through two filters `FUN_10016090`);
   the network sends them (`FUN_101185e0`). Laser Targeting held sets +0x230.
-- The user's gear has no torso-twist input: its torso joint (+0x11f0) only holds the sidestep's filtered angle
-  (`FUN_1003c270`); only AI gears turn the torso toward a target (`FUN_10036fa0`, only when +0x1f0 is clear, clamped by +0x26c).
-  The cockpit camera takes no keys; the external camera turns with Camera Left / Right / Up / Down (`FUN_1007c840`).
+- The user's torso joint (+0x11f0) holds the sidestep's filtered angle (`FUN_1003c270`). AI gears also turn toward a
+  target (`FUN_10036fa0`, only when +0x1f0 is clear, clamped by +0x26c). In a live retail T03 comparison the mouse
+  turned the cockpit viewport while leaving the chassis heading fixed. The port uses a shared aim and cockpit frame
+  in single-player. The external camera turns with Camera Left / Right / Up / Down (`FUN_1007c840`).
 - Targeting (`FUN_10114210`): the target +0x1d0 changes only on the keys: Target At Reticle (the object the reticle's
   ray found, +0x1ec → +0x1bc), Target Cycle / Previous Target (index +0x1d8 through the current contact list +0x1cc),
   Nearest Enemy (the enemy list +0x1c8), Target Friendly (the friendly list +0x1c4); Targeting OFF clears it.
@@ -1486,7 +1496,7 @@ unit or structure inside the radius the same damage word, delayed by distance / 
 - Laser hits are stored in a 32-position ring (`FUN_10117d90` → `FUN_10118c40`). Fire Artillery Strike
   (`FUN_1010a070`) consumes the oldest hit, writes the yellow ALPHA checkpoint in slot 16, and updates its map marker.
 - Radar Zoom (`FUN_10112ef0`) increases the radar radius at +0x730 by 50 m. It wraps from 400 m to 50 m. The HUD
-  displays the corresponding diameter.
+  displays the radius. The original Movement Systems HUD starts at 300 m with passive sensors.
 - The HUD toggle cycles three states (global `DAT_101dc338`, `FUN_10063cea`). The seven primary HUD colours come
   from the RGBA table at `DAT_1015d1d0`.
 - Squad commands (`FUN_100d1bc0`) read the six squad command keys; Command Group (0x10297158) is kept by the comms

@@ -91,7 +91,8 @@ TacticalMap::Box TacticalMap::Layout::button(int index) const {
 }
 
 void TacticalMap::pan(float x, float z) {
-    center_.x += x * span_;
+    // The north-up map follows the cockpit compass. Increasing world X moves west.
+    center_.x -= x * span_;
     center_.z += z * span_;
 }
 
@@ -102,7 +103,7 @@ void TacticalMap::zoom(float steps) {
 std::optional<Vec3> TacticalMap::pointAt(float x, float y, int width, int height) const {
     const Box b = layout(width, height).chart;
     if (!b.contains(x, y)) return {};
-    return center_ + Vec3(((x - b.x) / b.w - 0.5f) * span_, 0, ((y - b.y) / b.h - 0.5f) * span_);
+    return center_ + Vec3((0.5f - (x - b.x) / b.w) * span_, 0, ((y - b.y) / b.h - 0.5f) * span_);
 }
 
 std::optional<TacticalMap::Button> TacticalMap::buttonAt(float x, float y, int width, int height) const {
@@ -117,24 +118,50 @@ float TacticalMap::pickRadius(int width, int height) const {
     return 11 * l.scale * span_ / l.chart.w;
 }
 
+void TacticalMap::terrainView(FrameParams& frame, int width, int height) const {
+    if (width <= 0 || height <= 0) return;
+    const Box b = layout(width, height).chart;
+    frame.eye = center_ + Vec3(0, 1500.f, 0);
+    frame.view = Mat4::lookAt(frame.eye, center_, Vec3(0, 0, -1));
+    frame.proj = Mat4::identity();
+    frame.proj.m[0][0] = 2 * b.w / (width * span_);
+    frame.proj.m[1][1] = 2 * b.h / (height * span_);
+    frame.proj.m[2][2] = 1.f / 4096.f;
+    // Place the map camera's orthographic image in the same window rectangle as the map markers and input.
+    frame.proj.m[3][0] = 2 * (b.x + b.w * 0.5f) / width - 1;
+    frame.proj.m[3][1] = 1 - 2 * (b.y + b.h * 0.5f) / height;
+    frame.fogIntensity = 0;
+    frame.clearColor = Vec3(0.08f, 0.15f, 0.18f);
+}
+
 void TacticalMap::draw(Hud& hud, const Scene& scene, const std::vector<Marker>& markers, const std::string& recipient,
                        Placement placement, float mouseX, float mouseY, const std::string& status,
-                       const std::vector<std::string>& settings) const {
+                       const std::vector<std::string>& settings, bool renderedTerrain) const {
     const Layout l = layout(hud.width(), hud.height());
     const Box b = l.chart;
     const float s = l.scale;
     const uint32_t text = 0xcde9f1ffu, accent = 0x87e2eeffu;
-    hud.rect(0, 0, float(hud.width()), float(hud.height()), 0x09131bffu);
+    constexpr uint32_t background = 0x09131bffu;
+    if (renderedTerrain) {
+        const float right = b.x + b.w, bottom = b.y + b.h;
+        hud.rect(0, 0, float(hud.width()), b.y, background);
+        hud.rect(0, bottom, float(hud.width()), hud.height() - bottom, background);
+        hud.rect(0, b.y, b.x, b.h, background);
+        hud.rect(right, b.y, hud.width() - right, b.h, background);
+    } else {
+        hud.rect(0, 0, float(hud.width()), float(hud.height()), background);
+        hud.rect(b.x, b.y, b.w, b.h, 0x14252effu);
+    }
     hud.text(b.x, b.y - 28 * s, "TACTICAL MAP", text, 1.25f * s);
-    hud.rect(b.x, b.y, b.w, b.h, 0x14252effu);
 
     const Vec3 origin = center_ - Vec3(span_ * 0.5f, 0, span_ * 0.5f);
-    if (scene.hasTerrain()) {
+    const auto screenX = [&](float x) { return b.x + b.w - (x - origin.x) * b.w / span_; };
+    if (!renderedTerrain && scene.hasTerrain()) {
         constexpr int cells = 32;
         const float step = span_ / cells, pixel = b.w / cells;
         for (int z = 0; z < cells; ++z)
             for (int x = 0; x < cells; ++x) {
-                const float px = origin.x + (x + 0.5f) * step, pz = origin.z + (z + 0.5f) * step;
+                const float px = origin.x + (cells - x - 0.5f) * step, pz = origin.z + (z + 0.5f) * step;
                 if (px < 0 || px >= 4096 || pz < 0 || pz >= 4096) continue;
                 const float h = scene.groundHeight(px, pz);
                 const Surface* surface = scene.surfaceAt(px, pz);
@@ -144,12 +171,12 @@ void TacticalMap::draw(Hud& hud, const Scene& scene, const std::vector<Marker>& 
                     : scene.mission().hasWater && h < scene.waterLevel() ? 0x204866ffu : land;
                 hud.rect(b.x + x * pixel, b.y + z * pixel, pixel, pixel, color);
             }
-    } else {
+    } else if (!renderedTerrain) {
         // Ship decks and station hulls expose their walkable surfaces through the scene's hull graphs.
         const float nodeSize = std::clamp(7.f * b.w / span_, 1.5f * s, 7.f * s);
         for (const auto& graph : scene.walkGraphs())
             for (const Vec3& node : graph.nodes) {
-                const float x = b.x + (node.x - origin.x) * b.w / span_;
+                const float x = screenX(node.x);
                 const float y = b.y + (node.z - origin.z) * b.h / span_;
                 if (b.contains(x - nodeSize, y - nodeSize) && b.contains(x + nodeSize, y + nodeSize))
                     hud.rect(x - nodeSize * 0.5f, y - nodeSize * 0.5f, nodeSize, nodeSize, 0x658391ffu);
@@ -163,7 +190,7 @@ void TacticalMap::draw(Hud& hud, const Scene& scene, const std::vector<Marker>& 
     hud.frame(b.x, b.y, b.w, b.h, 0x52828dffu, s);
     hud.text(b.x + 6 * s, b.y + 5 * s, "N", accent, s);
     for (const Marker& marker : markers) {
-        const float x = b.x + (marker.position.x - origin.x) * b.w / span_;
+        const float x = screenX(marker.position.x);
         const float y = b.y + (marker.position.z - origin.z) * b.h / span_;
         if (x < b.x + 8 * s || x > b.x + b.w - 8 * s || y < b.y + 8 * s || y > b.y + b.h - 8 * s) continue;
         hud.rect(x - 3 * s, y - 3 * s, 6 * s, 6 * s, marker.color);

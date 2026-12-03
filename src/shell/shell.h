@@ -36,7 +36,7 @@ private:
         int chassis = -1;            // GameData::chassis index; -1 = the mission's own gear
         int variant = 0;
         bool used = true;
-        bool custom = false;         // changed in the shell (else historical / training keep the mission's own gear)
+        bool custom = false;         // changed in the shell (otherwise training keeps the mission's own gear)
         bool refit = false;          // weapons changed in the gear lab: `weapons` replaces the variant's loadout
         std::vector<std::pair<int, int>> weapons;  // hardpoint, weapon index
         bool restat = false;         // structure / perks / flaws changed in the gear lab: `rec` replaces the variant's
@@ -74,6 +74,7 @@ private:
     void credits();
     void pilots();
     void loadGame();
+    void openMissionList(Mode mode);
     void missionList();
     void briefing();
     void squad();
@@ -119,6 +120,8 @@ private:
     // persistence
     void loadRoster();
     void saveRoster();
+    void loadInstantSetup();
+    void saveInstantSetup() const;
     std::string campaignDestination() const;
     void autosave(char kind, const std::string& resume = {});
     CampaignPilot* pilot() { return cur_ >= 0 && size_t(cur_) < roster_.size() ? &roster_[size_t(cur_)] : nullptr; }
@@ -134,21 +137,22 @@ private:
     int cur_ = -1;
     bool registering_ = false;
     std::string newName_;
-    int newChassis_ = 0;
+    int newChassis_ = -1;
     int pilotScroll_ = 0, notesScroll_ = 0, loadSel_ = 0, loadScroll_ = 0;
     bool confirmDelete_ = false;
     // mission in preparation
     MsnInfo msn_;
     Slot user_;
     std::vector<Slot> squad_;        // chosen squad mates
-    std::vector<std::string> missions_;  // historical / training list
+    std::vector<MissionListEntry> missions_;
     int listSel_ = 0, listScroll_ = 0, briefScroll_ = 0, bioScroll_ = 0;
     std::string bioPilot_;
     int gearSlot_ = 0;               // gear screen: 0 = user, 1.. squad, 100+ instant-action enemies
     int gearNotesScroll_ = 0;
     // instant action
     std::vector<Slot> iaSquad_, iaEnemies_;
-    int iaMap_ = 0, iaWaves_ = 3;
+    int iaMap_ = 0, iaWaves_ = 1, iaScroll_ = 0;
+    Slot mpPlayer_;
     // results
     MissionResult result_;
     bool haveResult_ = false;

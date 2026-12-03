@@ -4,6 +4,8 @@
 
 #include <cmath>
 #include <cstring>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace hg2 {
@@ -180,6 +182,15 @@ bool GameData::load(const FileSystem& f) {
             }
             pilots.push_back(p);
         }
+    }
+    // The archive also contains unfinished training briefings. The menu uses the separate list on the disc.
+    std::istringstream training(text("SPTMSNDB.TXT"));
+    for (std::string line; std::getline(training, line);) {
+        std::istringstream row(line);
+        std::string keyword, id, title, briefing;
+        if (row >> keyword >> std::quoted(id) >> std::quoted(title) >> std::quoted(briefing) &&
+            lower(keyword) == "mission" && !briefing.empty())
+            trainingMissions.push_back({upper(stripExt(briefing)), title});
     }
     // instant action arenas
     std::string names = text("INSTACTN.TXT"), maps = text("INSTCTNF.TXT");
@@ -433,6 +444,29 @@ int GameData::weaponIndex(const std::string& wpn) const {
     std::string u = upper(wpn);
     for (size_t i = 0; i < weaponFiles.size(); i++)
         if (weaponFiles[i] == u) return int(i);
+    return -1;
+}
+
+int GameData::startingRounds(const VarWeapon& weapon) const {
+    // The original Gear Lab converts each variant's ammunition to rounds with a per-weapon multiplier
+    // (shell.dll FUN_1006f3e4). These multipliers are confirmed against stock single-player loadouts.
+    static constexpr std::pair<int, int> multipliers[] = {
+        {4, 2},   // APGL
+        {8, 5},   // DPG
+        {18, 1},  // hand grenade
+        {20, 4},  // gatling laser
+        {22, 1},  // heavy hand grenade
+        {40, 5},  // light autocannon
+        {56, 2},  // 24-round light rocket pack
+        {57, 2},  // 32-round light rocket pack
+        {70, 2},  // 36-round medium rocket pack
+    };
+    for (const auto& [id, multiplier] : multipliers) {
+        if (weapon.tableId != id) continue;
+        double rounds = std::round(double(weapon.ammo) * multiplier);
+        if (rounds >= 0 && rounds <= std::numeric_limits<int>::max()) return int(rounds);
+        break;
+    }
     return -1;
 }
 

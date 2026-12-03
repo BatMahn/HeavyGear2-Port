@@ -18,6 +18,7 @@ struct GearChoice {
     bool hasSystems = false;                       // the variant's sensors, manoeuvre, perks and flaws follow
     int sensors = 0, maneuver = 0;
     uint32_t perks = 0, flaws = 0;
+    std::vector<int> startingAmmo;                  // one per weapon, -1 uses its master definition
 };
 struct SquadMate {
     std::string name;
@@ -56,6 +57,7 @@ struct MissionResult {
     int kills = 0, shots = 0, hits = 0;
     std::vector<std::string> squadLost;  // squad mates destroyed
     std::string error;
+    bool playerDestroyed = false;
 };
 
 MissionResult runMission(AppContext& app, const MissionSetup& setup, const TestOptions* test = nullptr);

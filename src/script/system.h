@@ -45,7 +45,7 @@ public:
     virtual void queueDialog(const std::string&) {}
     virtual void flushDialog() {}
     // GetUnitStatus (UNIT_INFO): [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 skates),
-    // [2] flag, [3] targeted by the user, [4] targeting someone, [5] state byte.
+    // [2] active radar, [3] targeting flag, [4] targeting someone, [5] state byte.
     virtual void unitStatus(int unit, int32_t out[6]) { (void)unit, (void)out; }
     virtual void lockForwardStick(int unit, bool on) { (void)unit, (void)on; }
     virtual void setHitpoints(int unit, int hp) { (void)unit, (void)hp; }
@@ -114,7 +114,7 @@ public:
     std::string screenText;
     float screenTextUntil = 0;
     // Cinematic camera (ControlCamera): moves along a mission path for `duration` seconds looking at a unit, a point or
-    // another path. When the time runs out it raises `endSig` on the calling script but stays the view (finished) until
+    // another path. When the time runs out it broadcasts `endSig` but stays the view (finished) until
     // something switches the view (FUN_10092ff0): ControlCamera(), another camera kind, or the user's view key, which
     // raise `skipSig` instead if the camera had not finished yet. `kind` is the original's camera object (FUN_10092ff0
     // case 2..5): starting the same kind again just re-arms it, no signal for the old run.
@@ -128,7 +128,6 @@ public:
         float lookPoint[3] = {0, 0, 0};
         float duration = 0, t = 0;
         int endSig = -1, skipSig = -1;
-        ScriptVM* vm = nullptr;
     } cinematic;
     bool cinematicCamera(float eye[3], float at[3]);
     // The view leaves the scripted camera (FUN_10092ff0 case 0/1: cockpit or external view): raises the camera's
@@ -147,7 +146,7 @@ public:
     float fadeAlpha() const;  // 0 clear .. 1 black
     int focusOf(ScriptVM* vm) const;  // SetCinematicControl(on): letterboxed, no HUD
     const Mission* mission() const { return mission_; }
-    void startCinematic(ScriptVM& vm, int kind, const std::string& path, int endSig, int skipSig, float duration);
+    bool startCinematic(int kind, const std::string& path, int endSig, int skipSig, float duration);
     const std::string& message(int index) const;  // the mission's UserMessageFile line
     bool checkpointPosition(int id, float out[3]);
     bool addNavPoint(float x, float y, float z);

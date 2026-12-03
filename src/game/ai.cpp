@@ -147,7 +147,14 @@ bool AiSystem::assignPath(int o, const std::string& name) {
     return true;
 }
 void AiSystem::stop(int o) {
-    if (Unit* u = find(o)) u->path.clear(), u->drive = 0, u->braked = true;  // FullBrake: hold until ordered or attacked
+    if (Unit* u = find(o)) {
+        // FullBrake (FUN_100d45d0): stop the body and clear its current orders.
+        u->path.clear();
+        u->orders.clear();
+        u->body.halt();
+        u->drive = 0;
+        u->braked = true;
+    }
 }
 void AiSystem::speed(int o, float kph) {
     // SetSpeed (FUN_100d8790): brain +0x1d4 = kph x 0.278 / top speed, clamped to -1..1 — the throttle path orders use
@@ -159,7 +166,10 @@ void AiSystem::speed(int o, float kph) {
 void AiSystem::attack(int o, int t) {
     // Attack (FUN_100d89f0): lock the target (vtable +0x1c4 -> FUN_10050440, brain +0xa4) and make HuntTarget the
     // non-combat tactic
-    if (Unit* u = find(o)) u->forced = t, u->target = t, u->asleep = false, u->nonCombatTactic = "hunttarget";
+    if (Unit* u = find(o)) {
+        u->forced = t, u->target = t, u->asleep = false, u->nonCombatTactic = "hunttarget";
+        if (t >= 0) u->braked = false;
+    }
 }
 void AiSystem::notifyRange(int o, float r) {
     if (Unit* u = find(o)) u->enemyRange = std::max(0.f, r);
@@ -1189,7 +1199,7 @@ void AiSystem::update(float dt) {
         const bool directed = u.target >= 0 && u.target == u.forced;
         const bool retaliate = (u.attacker >= 0 && u.hitAgo < R.hitMemory) || (u.nearShooter >= 0 && u.nearAgo < R.hitMemory);
         const bool fireAtWill = u.engagement == Engagement::FireAtWill;
-        const bool fireAllowed = directed || fireAtWill || (u.engagement == Engagement::ReturnFire && retaliate);
+        const bool fireAllowed = !u.braked && (directed || fireAtWill || (u.engagement == Engagement::ReturnFire && retaliate));
         bool engage = haveTarget && u.exposed && fireAllowed &&
                       (directed || retaliate || (fireAtWill && (u.heardShot || u.nearEnemyDist <= R.engage || u.seen >= R.seenTime)));
         u.heardShot = false;
@@ -1261,7 +1271,7 @@ void AiSystem::update(float dt) {
         Vec3 leaderPos;
         bool pathFirst = !u.path.empty() && u.pathIdx < u.path.size() && u.forced < 0 &&
                          (combat_->range(u.object) <= 0 || (u.team == playerTeam && u.type != 0x48));
-        bool tacticDrives = !pathFirst && u.mode != 0 && !u.tactic.empty() && !(u.mode == 2 && u.leader >= 0);
+        bool tacticDrives = !u.braked && !pathFirst && u.mode != 0 && !u.tactic.empty() && !(u.mode == 2 && u.leader >= 0);
         // PathFollow1 (FUN_100ae440): from the nearest node of the unit's path, MOVE_DIRECT to a neighbour chosen at
         // random (50/50 back or on), clamped at the ends, so the unit wanders up and down its path for good.
         // PathFollow2 (FUN_100ae910, mode 0): walk the nodes in turn, looping, each with a random offset.
@@ -1626,7 +1636,7 @@ void AiSystem::update(float dt) {
             if (planRoute(me, u.lastSteer, u.object, u.detour)) u.detourGoal = u.lastSteer, u.detourIdx = 0;
             if (tacDbg) SDL_Log("ai %d route to %.0f,%.0f: %zu waypoints", u.object, u.lastSteer.x, u.lastSteer.z, u.detour.size());
         }
-        if (u.braked) in.throttle = 0, in.strafe = 0, in.run = false;
+        if (u.braked) in.throttle = in.turn = in.strafe = 0, in.run = false;
         if (!u.mobile) {  // turrets only rotate
             float y = u.body.yaw() + in.turn * 1.2f * dt;
             if (u.arc) y = u.arcHome + std::clamp(wrap(y - u.arcHome), u.arcMin, u.arcMax);

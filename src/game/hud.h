@@ -48,9 +48,10 @@ public:
     std::optional<Vec3> pointAt(float x, float y, int width, int height) const;
     std::optional<Button> buttonAt(float x, float y, int width, int height) const;
     float pickRadius(int width, int height) const;
+    void terrainView(FrameParams& frame, int width, int height) const;
     void draw(Hud& hud, const Scene& scene, const std::vector<Marker>& markers, const std::string& recipient,
               Placement placement, float mouseX, float mouseY, const std::string& status,
-              const std::vector<std::string>& settings) const;
+              const std::vector<std::string>& settings, bool renderedTerrain) const;
 
 private:
     struct Box {

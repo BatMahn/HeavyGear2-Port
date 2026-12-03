@@ -23,6 +23,7 @@ struct Loadout {
     int ammo = 0;      // -1 unlimited
     float cooldown = 0;
     int burstCount = 0;  // rounds of the current burst (weapon +0x1b4)
+    int ammoLimit = -1;  // the variant's capacity, when supplied
 };
 
 struct FiredShot {
@@ -36,7 +37,7 @@ public:
     bool init(const FileSystem& fs, Scene& scene, const GearDef& playerDef, int playerObject);
     void addUnit(int object, const GearDef& def);  // hit points from the definition (armour x10 or structure points)
     // Loadout from a shell gear variant: (hardpoint, MstrWpns.bin index) pairs replace the definition's weapons.
-    void setLoadout(int object, const std::vector<std::pair<int, int>>& weapons);
+    void setLoadout(int object, const std::vector<std::pair<int, int>>& weapons, const std::vector<int>* startingAmmo = nullptr);
     // A shell variant's construction stats (the .VAR record): armour and fire control replace the chassis' own.
     void setStats(int object, int armor, int fireControl);
     // Construction ratings and perks / flaws (the gear definition's Stats block, or the shell's variant record).
@@ -177,7 +178,7 @@ public:
     // does "once a frame" therefore runs at up to 60 Hz; the port takes those steps at this rate.
     static constexpr float kFrameHz = 60.f;
     void update(float dt);
-    void draw();
+    void draw(bool cockpitWeapon = false);
     std::string status() const;
     const std::vector<Loadout>& loadout() const { return units_.at(playerObject_).loadout; }
 
@@ -370,7 +371,7 @@ private:
     void destroyObject(int object, const Vec3& p);
     std::map<int, float> structure_;  // destructible objects without an armour stat: structure points left
     std::unordered_set<int> remoteStructures_;
-    std::vector<Loadout> buildLoadout(const GearDef& def);
+    std::vector<Loadout> buildLoadout(const GearDef& def, bool playerFallback);
     void partDestroyed(int object, Unit& u, Part& part, const Vec3& at);
 
     Scene* scene_ = nullptr;

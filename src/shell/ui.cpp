@@ -470,7 +470,14 @@ int Ui::listbox(const std::string& lbPath, const std::vector<std::string>& items
     float ix = float(ldl_.getInt(lb, "itemoffsetx", 4)), iy = float(ldl_.getInt(lb, "itemoffsety", 8));
     float hy = ldl_.childOf(lb, "header") ? 20.f : 0.f;
     float iw = it && ldl_.has(it, "widthpix") ? float(ldl_.getInt(it, "widthpix")) : r.w - ix - 14;
-    iw = std::min(iw, r.w - ix - 14);
+    const bool authoredWidth = ldl_.has(lb, "itemwidth");
+    if (authoredWidth) {
+        iw = std::min(float(ldl_.getInt(lb, "itemwidth")), r.w - ix);
+        // The Instant Action panel specifies its item origin relative to the containing panel.
+        iy = std::max(0.f, iy - float(ldl_.getInt(lb, "ypix")));
+    } else {
+        iw = std::min(iw, r.w - ix - 14);
+    }
     UiRect area{r.x + ix, r.y + iy + hy, iw, r.h - iy - hy - 6};
     int visible = std::max(1, int(area.h / ih));
     int maxScroll = std::max(0, int(items.size()) - visible);
@@ -501,7 +508,8 @@ int Ui::listbox(const std::string& lbPath, const std::vector<std::string>& items
         if (hov && pressed_) pressedOn_ = "#lb" + lbPath;
     }
     if (maxScroll > 0) {  // scroll bar: arrows and a thumb along the right edge
-        float sx = r.x + r.w - 14, top = area.y, bot = area.y + area.h;
+        float sx = authoredWidth ? area.x + area.w : r.x + r.w - 14;
+        float top = area.y, bot = area.y + area.h;
         image("SSBR001X.TGA", sx, top + 12, 12, std::max(0.f, bot - top - 24), 0xffffffffu, "tile");
         UiRect up{sx, top, 12, 12}, dn{sx, bot - 12, 12, 12};
         image(up.contains(mx_, my_) ? "SSAR001M.TGA" : "SSAR001U.TGA", up.x, up.y);

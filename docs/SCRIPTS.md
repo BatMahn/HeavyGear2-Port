@@ -96,10 +96,10 @@ fountains, lights, teleport…).
 | `RegisterString` ov0 / ov1 | -4 string / message index | `FUN_101338c0`: centre text for 5 s |
 | `SetFocusNotifyRange` | -4 range | the script unit's brain +0xbc |
 | `SetUnitFocus` ov0 / ov1 | -4 unit name / reference; returns 1 if alive | `FUN_100b8200`; event **23** fires on the watching script when the focus unit comes within range |
-| `GetUnitStatus` ov0 / ov1 | -4 unit reference / name; returns `UNIT_INFO` | `FUN_100d6850`: [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 SMS), [2] flag bit 20, [3]/[4] targeting, [5] state byte |
+| `GetUnitStatus` ov0 / ov1 | -4 unit reference / name; returns `UNIT_INFO` | `FUN_100d6850`: [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 SMS), [2] active radar (unit flag bit 20), [3]/[4] targeting, [5] state byte |
 | `LockForwardStick` | -8 unit, -4 on | |
 | `ControlCamera` ov0 | — (end) | `FUN_10092ff0(0)` |
-| ov1…ov5 | -4 duration, -8 end signal, -0xc skip signal; path name at -0x10 (ov1), -0x1c (ov2, look point -0x18), -0x14 (ov3 unit name / ov4 unit ref at -0x10), -0x18 (ov5, look path -0x10) | camera paths are mission paths; a missing path raises the end signal at once |
+| ov1…ov5 | -4 duration, -8 skip signal, -0xc end signal; path name at -0x10 (ov1), -0x1c (ov2, look point -0x18), -0x14 (ov3 unit name / ov4 unit ref at -0x10), -0x18 (ov5, look path -0x10) | `FUN_100bc7e0` broadcasts camera signals to the world; a missing path broadcasts the skip signal |
 | `SetCinematicControl` ov2 | -4 on | letterbox / cinematic mode |
 | `SetHitpoints` | -8 unit, -4 hit points (engine stores `hp << 14`) | |
 | `Invincible` | -8 unit, -4 on | unit flag bit 15 |
@@ -132,6 +132,9 @@ Script team numbers are mission teams minus 99 (99 neutral → 0, 100 the user's
 references: 0 and 6 the user, 4 the script's unit, 1 enemy in range, 2 friend in range, 3 focus, 5 attacker,
 7–0x11 / 0x12–0x17 the user's squad mates. Team alert (defcon) runs 0–5; `GetTeamDefcon` answers 6 for an
 unknown team.
+
+`FullBrake` cancels the unit's active orders and stops movement. The AI holds its own movement and fire until a new
+order or a hit releases it. In Defection, this keeps Calesto from firing on Aller before the player reaches them.
 
 ## Gear posture / movement (`.ECY`)
 

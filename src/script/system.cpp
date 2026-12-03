@@ -195,7 +195,6 @@ void ScriptSystem::detachScripts(int unit) {
             ScriptVM* v = i.vm.get();
             timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](const Timer& t) { return t.vm == v; }), timers_.end());
             if (fade.vm == v) fade.vm = nullptr;
-            if (cinematic.vm == v) cinematic.vm = nullptr;
         }
     vms_.erase(std::remove_if(vms_.begin(), vms_.end(), [&](const Instance& i) { return i.unit == unit; }), vms_.end());
 }
@@ -248,28 +247,31 @@ void samplePath(const MissionPath& p, float f, float out[3]) {
 }
 }  // namespace
 
-void ScriptSystem::startCinematic(ScriptVM& vm, int kind, const std::string& path, int endSig, int skipSig, float duration) {
+bool ScriptSystem::startCinematic(int kind, const std::string& path, int endSig, int skipSig, float duration) {
     if (endSig > 0x3f) endSig = -1;
     if (skipSig > 0x3f) skipSig = -1;
     const MissionPath* p = mission_ ? mission_->path(path) : nullptr;
     if (!p) {  // FUN_100d5f10 etc.: "Path %s does not exist", the skip signal goes out, the view stays as it was
         log("camera path " + path + " does not exist");
-        if (skipSig >= 0) vm.signal(skipSig);
-        return;
+        if (skipSig >= 0) worldSignal(skipSig);
+        return false;
     }
     // FUN_10092ff0: switching from another camera object raises that one's pending signal
     if (cinematic.active && cinematic.kind != kind) {
         int sig = cinematic.finished ? -1 : cinematic.skipSig;
-        if (sig >= 0 && cinematic.vm) cinematic.vm->signal(sig);
+        if (sig >= 0) worldSignal(sig);
     }
     cinematic = Cinematic{};
-    cinematic.active = true, cinematic.kind = kind, cinematic.path = p, cinematic.vm = &vm;
+    cinematic.active = true, cinematic.kind = kind, cinematic.path = p;
     cinematic.endSig = endSig, cinematic.skipSig = skipSig;
     cinematic.duration = duration > 0 ? duration : 5.f;
-    if (verbose)
+    if (verbose) {
+        const float* first = p->points.empty() ? p->anchor : p->points.front().data();
+        const float* last = p->points.empty() ? p->anchor : p->points.back().data();
         SDL_Log("[script] camera on path %s (%zu points, %.0f,%.0f,%.0f .. %.0f,%.0f,%.0f) for %.1fs (end signal %d, skip %d)", path.c_str(),
-                p->points.size(), p->points.front()[0], p->points.front()[1], p->points.front()[2], p->points.back()[0],
-                p->points.back()[1], p->points.back()[2], cinematic.duration, endSig, skipSig);
+                p->points.size(), first[0], first[1], first[2], last[0], last[1], last[2], cinematic.duration, endSig, skipSig);
+    }
+    return true;
 }
 
 bool ScriptSystem::cinematicCamera(float eye[3], float at[3]) {
@@ -294,7 +296,7 @@ void ScriptSystem::releaseCamera() {
     if (cinematic.active) {
         int sig = cinematic.finished ? -1 : cinematic.skipSig;  // a finished camera already raised its end signal
         cinematic.active = false;
-        if (sig >= 0 && cinematic.vm) cinematic.vm->signal(sig);
+        if (sig >= 0) worldSignal(sig);
     }
     if (verbose && cinematicMode) SDL_Log("[script] cinematic mode 0 (view back to the user)");
     cinematicMode = false;
@@ -371,11 +373,11 @@ void ScriptSystem::update(float dt) {
         fadeHold_ = !fade.in;  // stays black after a fade out
         if (fade.signal >= 0 && fade.vm) fade.vm->signal(fade.signal);
     }
-    // FUN_10093490: the current camera reports finished (timer run out, FUN_1007d2a0) -> its end signal, once
+    // FUN_10093490 broadcasts the current camera's end signal once through WorldSignal (FUN_100bc7e0).
     if (cinematic.active && !cinematic.finished && (cinematic.t += dt) >= cinematic.duration) {
         cinematic.finished = true, cinematic.t = cinematic.duration;
         if (verbose) SDL_Log("[script] camera finished (end signal %d)", cinematic.endSig);
-        if (cinematic.endSig >= 0 && cinematic.vm) cinematic.vm->signal(cinematic.endSig);
+        if (cinematic.endSig >= 0) worldSignal(cinematic.endSig);
     }
     // focus notification: event 23 on the watching script when its focus unit comes within range
     for (auto& [vm, f] : focus_) {
@@ -543,24 +545,24 @@ void ScriptSystem::bindBuiltins() {
         if (g_sys->verbose) SDL_Log("[script] camera back to the user");
     });
     V::bind("ControlCamera", 1, [](V& vm, const uint8_t* t, ScriptValue&) {
-        g_sys->startCinematic(vm, 3, vm.strings().get(argI(t, 0x10)), argI(t, 0xc), argI(t, 8), argF(t, 4));
+        g_sys->startCinematic(3, vm.strings().get(argI(t, 0x10)), argI(t, 0xc), argI(t, 8), argF(t, 4));
     });
     V::bind("ControlCamera", 2, [](V& vm, const uint8_t* t, ScriptValue&) {
-        g_sys->startCinematic(vm, 2, vm.strings().get(argI(t, 0x1c)), argI(t, 0xc), argI(t, 8), argF(t, 4));
-        auto& c = g_sys->cinematic;
-        c.hasLookPoint = true, c.lookPoint[0] = argF(t, 0x18), c.lookPoint[1] = argF(t, 0x14), c.lookPoint[2] = argF(t, 0x10);
+        if (g_sys->startCinematic(2, vm.strings().get(argI(t, 0x1c)), argI(t, 0xc), argI(t, 8), argF(t, 4))) {
+            auto& c = g_sys->cinematic;
+            c.hasLookPoint = true, c.lookPoint[0] = argF(t, 0x18), c.lookPoint[1] = argF(t, 0x14), c.lookPoint[2] = argF(t, 0x10);
+        }
     });
     V::bind("ControlCamera", 3, [](V& vm, const uint8_t* t, ScriptValue&) {
-        g_sys->startCinematic(vm, 4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4));
-        g_sys->cinematic.lookUnit = unitName(vm, t, 0x10);
+        if (g_sys->startCinematic(4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4)))
+            g_sys->cinematic.lookUnit = unitName(vm, t, 0x10);
     });
     V::bind("ControlCamera", 4, [](V& vm, const uint8_t* t, ScriptValue&) {
-        g_sys->startCinematic(vm, 4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4));
-        g_sys->cinematic.lookUnit = unitRef(vm, argI(t, 0x10));
+        if (g_sys->startCinematic(4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4)))
+            g_sys->cinematic.lookUnit = unitRef(vm, argI(t, 0x10));
     });
     V::bind("ControlCamera", 5, [](V& vm, const uint8_t* t, ScriptValue&) {
-        g_sys->startCinematic(vm, 5, vm.strings().get(argI(t, 0x18)), argI(t, 0xc), argI(t, 8), argF(t, 4));
-        if (g_sys->cinematic.active && g_sys->mission())
+        if (g_sys->startCinematic(5, vm.strings().get(argI(t, 0x18)), argI(t, 0xc), argI(t, 8), argF(t, 4)))
             g_sys->cinematic.lookPath = g_sys->mission()->path(vm.strings().get(argI(t, 0x10)));
     });
     // SetCinematicControl(unit, on) (FUN_100d66d0 / FUN_100d6710): brain +0x198, the unit only does what its script

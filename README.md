@@ -10,7 +10,7 @@ installation needed).
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
-## Status (v0.31.0)
+## Status (v0.32.0)
 
 The game now starts in the original shell, drawn from the game's own layouts and artwork:
 
@@ -25,7 +25,7 @@ The game now starts in the original shell, drawn from the game's own layouts and
 - **Historical** missions and **training** missions, each with their briefings; historical missions let you choose any
   chassis and variant and a squad of four.
 - **Instant action**: your gear and up to four squad mates against up to five enemy gears, 1–10 waves, any of the
-  15 arenas.
+  15 arenas. The setup saves the arena, roster, waves and gear choices between sessions.
 - Squad mates fly in formation behind you and fight what comes close; scripts address them as the mission's squad.
 - `Esc` in a mission pauses: resume, abort (back to the debriefing) or quit.
 - Settings and pilots are saved in your user folder (`~/.local/share/BatMahn/HG2Port` on Linux,

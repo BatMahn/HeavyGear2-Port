@@ -670,6 +670,23 @@ void Scene::addInstance(size_t index) {
         if (!inst.mesh && !inst.rig) return;
         Mat4 rot = Mat4::rotZ(float(o.rot[2]) * kDeg) * Mat4::rotX(float(o.rot[1]) * kDeg) *
                    Mat4::rotY(float(o.rot[0]) * kDeg);
+        if (o.hasQuat) {
+            // The ANN's quaternion is the placed orientation. Its Euler angles are left over from the editor.
+            const double w = o.quat[0], x = o.quat[1], y = o.quat[2], z = o.quat[3];
+            const double norm = w * w + x * x + y * y + z * z;
+            if (std::isfinite(norm) && norm > 1e-12) {
+                const double s = 2.0 / norm;
+                rot.m[0][0] = float(1 - s * (y * y + z * z));
+                rot.m[0][1] = float(s * (x * y - w * z));
+                rot.m[0][2] = float(s * (x * z + w * y));
+                rot.m[1][0] = float(s * (x * y + w * z));
+                rot.m[1][1] = float(1 - s * (x * x + z * z));
+                rot.m[1][2] = float(s * (y * z - w * x));
+                rot.m[2][0] = float(s * (x * z - w * y));
+                rot.m[2][1] = float(s * (y * z + w * x));
+                rot.m[2][2] = float(1 - s * (x * x + y * y));
+            }
+        }
         Mat4 world = rot * Mat4::translate(Vec3(float(o.pos[0]), float(o.pos[1]), float(o.pos[2])));
         inst.world = world;
         inst.object = int(index);
@@ -735,6 +752,7 @@ bool Scene::load(const std::string& missionName, std::string* err, const std::fu
     }
     if (!loadMission(b, mission_, err)) return false;
     if (prepare) prepare(mission_);
+    if (mission_.terrain.empty()) mission_.hasWater = false;  // a space scene has no ground water plane
     SDL_Log("mission '%s': terrain %s, %zu objects, %zu definitions", mission_.title.c_str(),
             mission_.terrain.c_str(), mission_.objects.size(), mission_.defs.size());
     if (!mission_.terrain.empty()) {
@@ -785,14 +803,14 @@ FrameParams Scene::frameDefaults() const {
     return fp;
 }
 
-void Scene::render(const FrameParams& fp) {
-    if (sky_) {
+void Scene::render(const FrameParams& fp, bool terrainView) {
+    if (sky_ && !terrainView) {
         // Sky follows the camera, unlit, no fog depth (drawn first).
         r_.draw(sky_, Mat4::translate(fp.eye), false, 1.f, false, true);
     }
     if (terrainMesh_) r_.draw(terrainMesh_, Mat4::identity(), true);
     for (auto& i : instances_) {
-        if (i.hidden || i.noDraw) continue;
+        if (i.hidden || i.noDraw || (terrainView && isUnit(i.object))) continue;
         if (i.rig) {
             walkPose(i, [&](int fi, const Frame& f, const Mat4& w, bool hidden) {
                 if (hidden || !i.rig->parts[size_t(fi)]) return;

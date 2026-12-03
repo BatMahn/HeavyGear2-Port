@@ -15,6 +15,7 @@ struct GearDef {
     std::string animScript, scriptFile, detailMap;
     // Stats (0x8f)
     int sensors = 0, fireControl = 0, armor = 0, size = 0, maneuverability = 0, movement1 = 0, movement2 = 0;
+    bool hasMovement1 = false;
     uint32_t perks = 0, flaws = 0;  // 0x9b PerksFlaws bit fields (the shell's layout, see GameData::perkFields)
     float maxWalkSpeed = 0, maxRunSpeed = 0;
     // LeftFootSound / RightFootSound (0x99 / 0x9a, +0xc08 / +0xc0c): the two points of the walk cycle (fractions)

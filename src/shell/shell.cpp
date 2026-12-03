@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <set>
 #include <sstream>
 
@@ -145,20 +147,26 @@ bool Shell::init() {
     iaSquad_.assign(5, Slot{});
     iaEnemies_.assign(5, Slot{});
     const char* squadNames[] = {"", "Kage", "Pinter", "Temple", "Mailliaux"};
-    for (int i = 0; i < 5; i++) {
-        iaSquad_[size_t(i)].pilot = squadNames[i];
-        iaSquad_[size_t(i)].used = i == 0;
-        iaEnemies_[size_t(i)].pilot = "Enemy " + std::to_string(i + 1);
-        iaEnemies_[size_t(i)].used = i < 2;
-    }
-    auto pick = [&](const char* n) {
-        const Chassis* c = data_.findChassis(n);
-        return c ? c->index : 0;
+    auto pick = [&](const std::string& name) {
+        const Chassis* chassis = data_.findChassis(name);
+        return chassis ? chassis->index : 0;
     };
-    iaSquad_[0].chassis = pick("Jaguar");
-    for (int i = 1; i < 5; i++) iaSquad_[size_t(i)].chassis = pick("Hunter");
-    iaEnemies_[0].chassis = pick("Black Mamba"), iaEnemies_[1].chassis = pick("Iguana");
-    for (int i = 2; i < 5; i++) iaEnemies_[size_t(i)].chassis = pick("Warrior");
+    const int cheetah = pick("Dark Cheetah");
+    for (int i = 0; i < 5; i++) {
+        Slot& ally = iaSquad_[size_t(i)];
+        ally.pilot = squadNames[i];
+        const Pilot* pilot = data_.findPilot(ally.pilot);
+        ally.chassis = pilot ? pick(pilot->chassis) : cheetah;
+        ally.variant = defaultVariant(ally.chassis);
+        ally.used = i == 0;
+        Slot& enemy = iaEnemies_[size_t(i)];
+        enemy.pilot = "Enemy " + std::to_string(i + 1);
+        enemy.chassis = cheetah;
+        enemy.variant = defaultVariant(cheetah);
+        enemy.used = i == 0;
+    }
+    mpPlayer_.chassis = pick("Jaguar");
+    loadInstantSetup();
     return true;
 }
 
@@ -280,6 +288,7 @@ void Shell::run() {
         if (app_.r.beginFrame(fp)) app_.r.endFrame();
     }
     saveRoster();
+    if (mode_ == Mode::Instant && (scr_ == Scr::Instant || scr_ == Scr::Gear)) saveInstantSetup();
     app_.settings.save(app_.prefDir + "settings.cfg");
 }
 
@@ -304,15 +313,7 @@ bool Shell::screenshot(const std::string& screen, const std::string& png, float 
         roster_[0].saves = {{"S2J", 'L', "2026-11-11 10:00", {}}, {"S2J", 'R', "2026-11-11 10:30", {}}, {"S1J", 'L', "2026-11-11 10:31", {}}};
         go(Scr::Load);
     } else if (s == "missions") {
-        mode_ = arg == "historical" ? Mode::Historical : Mode::Training;
-        missions_.clear();
-        for (int i = 1; i <= 10; i++) {
-            char id[8];
-            snprintf(id, sizeof id, "%c%02d", mode_ == Mode::Training ? 'T' : 'H', i);
-            MsnInfo m;
-            if (data_.msn(id, m)) missions_.push_back(id);
-        }
-        go(Scr::Missions);
+        openMissionList(arg == "historical" ? Mode::Historical : Mode::Training);
     } else if (s == "briefing" || s == "squad" || s == "gear" || s == "debrief") {
         mode_ = arg.empty() || arg[0] == 'S' ? Mode::Campaign : arg[0] == 'H' ? Mode::Historical : Mode::Training;
         if (mode_ == Mode::Campaign) {
@@ -397,21 +398,9 @@ void Shell::mainMenu() {
 void Shell::singleMenu() {
     background(kSplashArt);
     for (const char* w : {"splash_single_player", "splash_single_historical", "splash_training", "splash_instant_action", "splash_back"}) ui_.window(w);
-    auto list = [&](Mode m, char prefix) {
-        mode_ = m;
-        missions_.clear();
-        for (int i = 1; i <= 10; i++) {
-            char id[8];
-            snprintf(id, sizeof id, "%c%02d", prefix, i);
-            MsnInfo info;
-            if (data_.msn(id, info)) missions_.push_back(id);
-        }
-        listSel_ = 0, listScroll_ = 0;
-        go(Scr::Missions);
-    };
     if (ui_.clicked("splash_single_player.enter")) mode_ = Mode::Campaign, registering_ = roster_.empty(), go(Scr::Pilots);
-    else if (ui_.clicked("splash_single_historical.enter")) list(Mode::Historical, 'H');
-    else if (ui_.clicked("splash_training.btn")) list(Mode::Training, 'T');
+    else if (ui_.clicked("splash_single_historical.enter")) openMissionList(Mode::Historical);
+    else if (ui_.clicked("splash_training.btn")) openMissionList(Mode::Training);
     else if (ui_.clicked("splash_instant_action.enter")) mode_ = Mode::Instant, go(Scr::Instant);
     else if (ui_.clicked("splash_back.btn") || ui_.keyPressed(SDLK_ESCAPE)) go(Scr::Main);
 }
@@ -873,6 +862,10 @@ void Shell::pilots() {
         for (auto& c : data_.chassis) squadChassis.push_back(c.name), squadIdx.push_back(c.index);
     if (!registering_) ui_.window("character_listbox_title");
     if (registering_) {
+        if (newChassis_ < 0) {
+            auto warrior = std::find(squadChassis.begin(), squadChassis.end(), "Dark Warrior");
+            newChassis_ = warrior == squadChassis.end() ? 0 : int(warrior - squadChassis.begin());
+        }
         newChassis_ = std::clamp(newChassis_, 0, int(squadIdx.size()) - 1);
         const Chassis& ch = data_.chassis[size_t(squadIdx[size_t(newChassis_)])];
         ui_.hidden["character_register.name_input"] = false;
@@ -955,7 +948,7 @@ void Shell::pilots() {
         return;
     }
     if (ui_.clicked("back_character_scrn.back") || ui_.keyPressed(SDLK_ESCAPE)) go(Scr::Single);
-    else if (ui_.clicked("low_new_pilot.btn")) registering_ = true, newName_.clear();
+    else if (ui_.clicked("low_new_pilot.btn")) registering_ = true, newName_.clear(), newChassis_ = -1;
     else if (ui_.clicked("low_delete_pilot.btn") && p) confirmDelete_ = true;
     else if (ui_.clicked("low_load_game.btn") && p) loadSel_ = int(p->saves.size()) - 1, loadScroll_ = std::max(0, loadSel_ - 10), go(Scr::Load);
     else if ((ui_.clicked("low_new_game.btn") || ui_.clicked("low_continue.btn")) && p) {
@@ -1023,9 +1016,39 @@ void Shell::loadGame() {
 }
 
 // ---------------------------------------------------------------- mission lists (historical / training)
+void Shell::openMissionList(Mode mode) {
+    mode_ = mode;
+    missions_.clear();
+    if (mode == Mode::Training && !data_.trainingMissions.empty()) {
+        for (const auto& entry : data_.trainingMissions) {
+            MsnInfo info;
+            if (data_.msn(entry.id, info))
+                missions_.push_back({entry.id, entry.title.empty() ? missionName(info) : entry.title});
+        }
+    } else {
+        const char prefix = mode == Mode::Training ? 'T' : 'H';
+        for (int i = 1; i <= 10; ++i) {
+            char id[8];
+            snprintf(id, sizeof id, "%c%02d", prefix, i);
+            MsnInfo info;
+            if (data_.msn(id, info)) missions_.push_back({id, missionName(info)});
+        }
+    }
+    listSel_ = listScroll_ = briefScroll_ = 0;
+    go(Scr::Missions);
+}
+
 std::string Shell::missionName(const MsnInfo& m) const {
     if (!m.title.empty() && m.title != "TEMP TITLE") return m.title;
-    // historical missions carry a placeholder title: use the briefing's location line
+    if (mode_ == Mode::Historical && !m.ann.empty()) {
+        Bytes bytes;
+        Mission mission;
+        if (app_.fs.read("mission/" + m.ann, bytes) && loadMission(bytes, mission)) {
+            const std::string title = lower(mission.title);
+            if (!title.empty() && title != "none" && title != "temp title") return mission.title;
+        }
+    }
+    // A custom briefing can still identify an untitled mission by its location.
     std::string b = m.briefing;
     size_t p = b.find("Location");
     if (p != std::string::npos) {
@@ -1041,26 +1064,17 @@ std::string Shell::missionName(const MsnInfo& m) const {
 
 void Shell::missionList() {
     background(kTrideoArt);
-    std::vector<std::string> items;
-    std::vector<MsnInfo> infos;
-    for (auto& id : missions_) {
-        MsnInfo m;
-        data_.msn(id, m);
-        infos.push_back(m);
-        items.push_back(std::to_string(items.size() + 1) + ". " + missionName(m));
-    }
     bool training = mode_ == Mode::Training;
-    std::string lb = training ? "missions_historical" : "missions_historical";
-    ui_.text[lb + ".lb.header.switch0"] = training ? "TRAINING" : "HISTORICAL";
+    std::vector<std::string> items;
+    for (const auto& entry : missions_) items.push_back(entry.title);
+    std::string lb = training ? "missions_training" : "missions_historical";
+    ui_.text[lb + ".lb.header.switch0"] = "MISSIONS";
     ui_.window(lb);
     int c = ui_.listbox(lb + ".lb", items, listSel_, listScroll_);
     if (c >= 0 && c != listSel_) listSel_ = c, briefScroll_ = 0;
     listSel_ = std::clamp(listSel_, 0, std::max(0, int(items.size()) - 1));
-    if (!infos.empty()) {
-        const MsnInfo& m = infos[size_t(listSel_)];
-        ui_.text["ln_brf_video_title.static"] = missionName(m);
-        ui_.window("ln_brf_video_title");
-        ui_.hidden["ln_brf_video.display"] = true;
+    MsnInfo m;
+    if (!missions_.empty() && data_.msn(missions_[size_t(listSel_)].id, m)) {
         ui_.image("SFRA016X.TGA", 262, 58);
         ui_.image(m.image, 262, 58, 300, 130);
         ui_.window("ln_brf_summary_title");
@@ -1075,7 +1089,7 @@ void Shell::missionList() {
     ui_.window(go2);
     if (ui_.clicked("back.back") || ui_.keyPressed(SDLK_ESCAPE)) go(Scr::Single);
     else if (ui_.clicked(go2 + ".btn") && !missions_.empty()) {
-        if (openMission(missions_[size_t(listSel_)])) {
+        if (openMission(missions_[size_t(listSel_)].id)) {
             if (training && msn_.squadMax <= 1 && msn_.pilots.empty()) launch();
             else go(Scr::Briefing);
         }
@@ -1114,6 +1128,7 @@ bool Shell::openMission(const std::string& id) {
         SDL_Log("shell: briefing %s.MSN not found", id.c_str());
         return false;
     }
+    if (mode_ == Mode::Historical) m.title = missionName(m);
     msn_ = m;
     user_ = Slot{};
     CampaignPilot* p = pilot();
@@ -1129,7 +1144,8 @@ bool Shell::openMission(const std::string& id) {
         applyRestat(user_, p->restat);
     } else {
         user_.pilot = "Commander";
-        user_.chassis = missionGear(id);
+        const Chassis* hunter = mode_ == Mode::Historical ? data_.findChassis("Hunter") : nullptr;
+        user_.chassis = hunter ? hunter->index : missionGear(id);
         user_.variant = defaultVariant(user_.chassis);
     }
     if (!m.forcedChassis.empty()) {  // training missions put the user in a set gear
@@ -1150,11 +1166,27 @@ void Shell::defaultSquad() {
         Slot s;
         s.pilot = name;
         if (pp) {
-            if (const Chassis* c = data_.findChassis(pp->chassis)) {
-                s.chassis = c->index;
-                s.variant = defaultVariant(c->index);
-                for (size_t i = 0; i < c->variants.size(); i++)
-                    if (lower(c->variants[i].name) == lower(pp->variant)) s.variant = int(i);
+            const Chassis* ch = nullptr;
+            if (mode_ == Mode::Historical && msn_.fixedSquad) {
+                // The historical roster starts in standard service gears. The pilot biographies describe their
+                // different campaign assignments.
+                static const std::pair<const char*, const char*> gear[] = {
+                    {"Kage", "Warrior"}, {"Mailliaux", "Snakeeye BM"}, {"Temple", "Chameleon"}, {"Wallis", "Den Mother"}
+                };
+                for (const auto& [pilotName, chassis] : gear) {
+                    if (name == pilotName) {
+                        ch = data_.findChassis(chassis);
+                        break;
+                    }
+                }
+            }
+            const std::string variant = ch ? "standard" : lower(pp->variant);
+            if (!ch) ch = data_.findChassis(pp->chassis);
+            if (ch) {
+                s.chassis = ch->index;
+                s.variant = defaultVariant(ch->index);
+                for (size_t i = 0; i < ch->variants.size(); i++)
+                    if (lower(ch->variants[i].name) == variant) s.variant = int(i);
             }
         }
         if (s.chassis < 0) s.chassis = user_.chassis >= 0 ? user_.chassis : 0, s.variant = defaultVariant(s.chassis);
@@ -1208,9 +1240,17 @@ bool Shell::slotRecord(const Slot& s, VarRecord& r) const {
 GearChoice Shell::gearChoice(const Slot& s) const {
     GearChoice g;
     g.chassis = s.chassis;
-    g.weapons = loadoutFor(s);
+    if (s.refit) g.weapons = s.weapons;
     VarRecord r;
     if (slotRecord(s, r)) {
+        if (!s.refit) {
+            for (const auto& w : r.weapons) {
+                int index = data_.weaponIndex(w.wpn);
+                if (index < 0) continue;
+                g.weapons.push_back({w.slot, index});
+                g.startingAmmo.push_back(data_.startingRounds(w));
+            }
+        }
         g.armor = r.armor, g.fireControl = r.fireControl;
         g.hasSystems = true, g.sensors = r.sensors, g.maneuver = r.maneuver, g.perks = r.perks, g.flaws = r.flaws;
     }
@@ -1657,11 +1697,24 @@ bool Shell::fullscreenMovie() {
 // ---------------------------------------------------------------- briefing
 void Shell::briefing() {
     background(kTrideoArt);
+    const bool showThreat = mode_ != Mode::Training;
+    int totalThreat = 0, largestThreat = 0;
+    auto briefingThreat = [&](const std::string& widget, const Slot& slot) {
+        const std::string field = widget + ".sw.threat";
+        Threat threat;
+        bool known = slotThreat(slot, threat);
+        ui_.hidden[field] = !showThreat || !known;
+        if (known) {
+            ui_.text[field] = "Threat = " + std::to_string(threat.total);
+            totalThreat += threat.total;
+            largestThreat = std::max(largestThreat, threat.total);
+        }
+    };
     // the user's gear
     ui_.text["pilot_0.sw.name"] = user_.pilot;
     ui_.text["pilot_0.sw.chassis"] = slotChassisName(user_);
     ui_.text["pilot_0.sw.variant"] = slotVariantName(user_);
-    ui_.hidden["pilot_0.sw.threat"] = true;
+    briefingThreat("pilot_0", user_);
     ui_.disabled["pilot_0.sw.chassis"] = true;
     std::vector<std::string> vn;
     std::vector<int> vi;
@@ -1686,7 +1739,7 @@ void Shell::briefing() {
         ui_.text[w + ".sw.name"] = s.pilot;
         ui_.text[w + ".sw.chassis"] = slotChassisName(s);
         ui_.text[w + ".sw.variant"] = slotVariantName(s);
-        ui_.hidden[w + ".sw.threat"] = true;
+        briefingThreat(w, s);
         ui_.disabled[w + ".sw.variant"] = true;
         UiRect r = ui_.window(w);
         if (const Pilot* pp = data_.findPilot(s.pilot)) ui_.image(pp->portrait, r.x + 3, r.y + 3, 65, 58);
@@ -1728,6 +1781,14 @@ void Shell::briefing() {
     TextStyle st;
     st.size = 7, st.wrap = true, st.insetX = 10, st.insetY = 7;
     ui_.scrollText(msn_.briefing, {r.x, r.y, 300, r.h}, st, briefScroll_);
+    if (showThreat) {
+        ui_.text["squad_launch_threat_total.body"] = "Current Squad Threat = " + std::to_string(totalThreat);
+        ui_.window("squad_launch_threat_total");
+        if (msn_.threatMax > 0) {
+            ui_.text["squad_launch_threat_max.body"] = "Max Squad Threat = " + std::to_string(msn_.threatMax);
+            ui_.window("squad_launch_threat_max");
+        }
+    }
     if (!threatDlg_.empty()) {
         std::string msg = ui_.text[threatDlg_ + ".pane.msg"];
         ui_.window(threatDlg_);
@@ -1760,19 +1821,13 @@ void Shell::briefing() {
     } else if (ui_.clicked("low_squad.btn")) {
         go(Scr::Squad);
     } else if (ui_.clicked("low_launch.btn")) {
-        // the mission's threat limits: threatMin is the most one gear may carry, threatMax the squad's total
-        int total = 0, worst = 0;
-        Threat t;
-        if (slotThreat(user_, t)) total += t.total, worst = std::max(worst, t.total);
-        for (auto& s : squad_)
-            if (slotThreat(s, t)) total += t.total, worst = std::max(worst, t.total);
-        if (msn_.threatMin > 0 && worst > msn_.threatMin) {
+        if (msn_.threatMin > 0 && largestThreat > msn_.threatMin) {
             threatDlg_ = "dlg_exceed_gear_max_threat";
-            ui_.text[threatDlg_ + ".pane.msg"] = "A gear in your squad has a threat value of " + std::to_string(worst) +
+            ui_.text[threatDlg_ + ".pane.msg"] = "A gear in your squad has a threat value of " + std::to_string(largestThreat) +
                                                  ". This mission allows at most " + std::to_string(msn_.threatMin) + " per gear.";
-        } else if (msn_.threatMax > 0 && total > msn_.threatMax) {
+        } else if (msn_.threatMax > 0 && totalThreat > msn_.threatMax) {
             threatDlg_ = "dlg_exceed_max_threat";
-            ui_.text[threatDlg_ + ".pane.msg"] = "Your squad's threat value is " + std::to_string(total) + ". This mission allows " +
+            ui_.text[threatDlg_ + ".pane.msg"] = "Your squad's threat value is " + std::to_string(totalThreat) + ". This mission allows " +
                                                  std::to_string(msn_.threatMax) + ".";
         } else {
             launch();
@@ -1866,7 +1921,9 @@ void Shell::gear() {
     }
     background(kTrideoArt);
     Slot* s = &user_;
-    if (mode_ == Mode::Instant || mode_ == Mode::Multi) {
+    if (mode_ == Mode::Multi) {
+        s = &mpPlayer_;
+    } else if (mode_ == Mode::Instant) {
         if (gearSlot_ >= 100) s = &iaEnemies_[size_t(std::clamp(gearSlot_ - 100, 0, 4))];
         else s = &iaSquad_[size_t(std::clamp(gearSlot_, 0, 4))];
     } else if (gearSlot_ > 0 && size_t(gearSlot_ - 1) < squad_.size()) {
@@ -2153,8 +2210,8 @@ void Shell::launch() {
     setup.mission = msn_.id;
     setup.title = msn_.title.empty() || msn_.title == "TEMP TITLE" ? missionName(msn_) : msn_.title;
     if (mode_ == Mode::Instant) {
+        saveInstantSetup();
         setup.mission = data_.iaMaps.empty() ? "D01" : data_.iaMaps[size_t(std::clamp(iaMap_, 0, int(data_.iaMaps.size()) - 1))];
-        setup.player.chassis = iaSquad_[0].chassis;
         setup.player = gearChoice(iaSquad_[0]);
         for (size_t i = 1; i < iaSquad_.size(); i++)
             if (iaSquad_[i].used) setup.squad.push_back({iaSquad_[i].pilot, gearChoice(iaSquad_[i])});
@@ -2163,7 +2220,7 @@ void Shell::launch() {
         if (setup.enemies.empty()) setup.enemies.push_back({iaEnemies_[0].pilot, gearChoice(iaEnemies_[0])});
         setup.waves = std::max(1, iaWaves_);
     } else {
-        if (mode_ == Mode::Campaign || user_.custom || !msn_.forcedChassis.empty()) {
+        if (mode_ == Mode::Campaign || mode_ == Mode::Historical || user_.custom || !msn_.forcedChassis.empty()) {
             setup.player = gearChoice(user_);
         }
         for (auto& s : squad_) setup.squad.push_back({s.pilot, gearChoice(s)});
@@ -2188,7 +2245,7 @@ void Shell::launch() {
     if (CampaignPilot* p = pilot(); p && mode_ == Mode::Campaign && result_.outcome != MissionResult::Error) {
         p->sorties++;
         p->kills += result_.kills, p->shots += result_.shots, p->hits += result_.hits;
-        if (result_.outcome == MissionResult::Failure) p->deaths++;
+        if (result_.playerDestroyed) p->deaths++;
         if (result_.outcome == MissionResult::Success || result_.outcome == MissionResult::Alternate) {
             for (auto& l : result_.squadLost)
                 if (std::find(p->lost.begin(), p->lost.end(), l) == p->lost.end()) p->lost.push_back(l);
@@ -2199,13 +2256,14 @@ void Shell::launch() {
             saveRoster();
         }
     }
-    go(Scr::Debrief);
+    go(mode_ == Mode::Instant && result_.outcome == MissionResult::Failure ? Scr::Instant : Scr::Debrief);
     ui_.begin(app_.r.width(), app_.r.height());
 }
 
 void Shell::debrief() {
     background(kTrideoArt);
     const MissionResult& r = result_;
+    bool missionList = mode_ == Mode::Historical || mode_ == Mode::Training;
     std::string text;
     bool won = r.outcome == MissionResult::Success, alt = r.outcome == MissionResult::Alternate;
     if (r.outcome == MissionResult::Error) {
@@ -2217,14 +2275,15 @@ void Shell::debrief() {
         text = won ? "All enemy waves destroyed." : r.outcome == MissionResult::Aborted ? "Mission aborted." : "Your squad was defeated.";
     } else {
         text = won ? msn_.success : alt ? msn_.alternate : msn_.failure;
-        if (r.outcome == MissionResult::Aborted) text = "Mission aborted.";
+        if (r.outcome == MissionResult::Aborted && (!missionList || text.empty())) text = "Mission aborted.";
     }
-    if (!r.squadLost.empty()) text += "\n\nLost in action: " + join(r.squadLost, ',');
+    if (!missionList && !r.squadLost.empty()) text += "\n\nLost in action: " + join(r.squadLost, ',');
     {
         TextStyle ts = ui_.style(ui_.ldl().find("dbrf_title.title"));
         ts.vcenter = false;
         UiRect tr = ui_.rectOf("dbrf_title");
-        std::string head = won ? "MISSION SUCCESSFUL" : alt ? "DEBRIEFING" : r.outcome == MissionResult::Aborted ? "MISSION ABORTED" : "MISSION FAILED";
+        const char* head = missionList || mode_ == Mode::Campaign || alt ? "DEBRIEFING" : won ? "MISSION SUCCESSFUL"
+                           : r.outcome == MissionResult::Aborted ? "MISSION ABORTED" : "MISSION FAILED";
         ui_.textBox(head, {tr.x, tr.y - 4, 300, 18}, ts, ts.color);
     }
     UiRect br = ui_.rectOf("dbrf_body");
@@ -2232,11 +2291,25 @@ void Shell::debrief() {
     TextStyle st;
     st.size = 7, st.wrap = true, st.insetX = 10, st.insetY = 8;
     ui_.scrollText(text, {br.x, br.y, 300, br.h}, st, briefScroll_);
+    if (missionList) {
+        ui_.window("low_dbrf_continue");
+        if (ui_.clicked("low_dbrf_continue.btn")) {
+            if (mode_ == Mode::Historical) listSel_ = listScroll_ = 0;
+            go(Scr::Missions);
+        }
+        return;
+    }
     char buf[32];
     ui_.text["dbrf_stats.bg.kills_val"] = std::to_string(r.kills);
-    snprintf(buf, sizeof buf, "%d%%", r.shots ? int(100.f * float(r.hits) / float(r.shots)) : 0);
-    ui_.text["dbrf_stats.bg.acc_val"] = std::min(r.hits, r.shots) == r.hits ? buf : "100%";
-    ui_.text["dbrf_stats.bg.cas_val"] = std::to_string(r.squadLost.size());
+    if (mode_ == Mode::Campaign) {
+        const double accuracy = r.shots > 0 ? 100.0 * std::clamp(r.hits, 0, r.shots) / r.shots : 0.0;
+        snprintf(buf, sizeof buf, "%.2f%%", accuracy);
+    } else {
+        snprintf(buf, sizeof buf, "%d%%", r.shots ? int(100.f * float(std::min(r.hits, r.shots)) / float(r.shots)) : 0);
+    }
+    ui_.text["dbrf_stats.bg.acc_val"] = buf;
+    const bool playerCasualty = mode_ == Mode::Campaign && r.playerDestroyed;
+    ui_.text["dbrf_stats.bg.cas_val"] = std::to_string(r.squadLost.size() + (playerCasualty ? 1 : 0));
     ui_.text["dbrf_stats.bg.inj_val"] = hhmmss(r.time);
     ui_.text["dbrf_stats.bg.injuries"] = "TIME";
     ui_.window("dbrf_stats");
@@ -2269,7 +2342,7 @@ void Shell::debrief() {
 
 // ---------------------------------------------------------------- multiplayer (the port's own LAN / internet play)
 NetGear Shell::mpGear() const {
-    GearChoice g = gearChoice(iaSquad_[0]);
+    GearChoice g = gearChoice(mpPlayer_);
     NetGear n;
     n.chassis = g.chassis, n.weapons = g.weapons, n.armor = g.armor, n.fireControl = g.fireControl;
     n.hasSystems = g.hasSystems, n.sensors = g.sensors, n.maneuver = g.maneuver, n.perks = g.perks, n.flaws = g.flaws;
@@ -2361,7 +2434,7 @@ void Shell::multiplayer() {
         field("GAME NAME", title, {300, 58, 220, 18}, 3, false);
     }
     {
-        Slot& me = iaSquad_[0];
+        Slot& me = mpPlayer_;
         ui_.textBox("YOUR GEAR", {40, 168, 220, 12}, hs, hs.color);
         Threat t;
         std::string g = slotChassisName(me) + " / " + slotVariantName(me);
@@ -2609,17 +2682,18 @@ void Shell::instantAction() {
         ui_.text[w + ".sw.name"] = s.pilot.empty() ? "Commander" : s.pilot;
         ui_.text[w + ".sw.chassis"] = slotChassisName(s);
         ui_.text[w + ".sw.variant"] = slotVariantName(s);
-        ui_.hidden[w + ".sw.threat"] = true;
+        Threat threat;
+        bool knownThreat = slotThreat(s, threat);
+        ui_.hidden[w + ".sw.threat"] = !knownThreat;
+        if (knownThreat) ui_.text[w + ".sw.threat"] = "Threat = " + std::to_string(threat.total);
         ui_.disabled[w + ".sw.chassis"] = !s.used;
         ui_.disabled[w + ".sw.variant"] = !s.used;
         ui_.window(w);
-        if (!sw.empty()) {
-            ui_.selected[sw + ".sw"] = s.used;
-            ui_.text[sw + ".sw"] = s.used ? "ON" : "";
-            ui_.window(sw);
-            if (toggleable && ui_.clicked(sw + ".sw")) s.used = !s.used;
-        }
-        if (!s.used) return;
+        ui_.selected[sw + ".sw"] = s.used;
+        ui_.text[sw + ".sw"] = s.used ? "ON" : "";
+        ui_.window(sw);
+        if (toggleable && ui_.clicked(sw + ".sw")) s.used = !s.used;
+        if (!s.used) return 0;
         int pick = dropdown(w + ".sw.chassis", chassisList(), s.chassis, "c" + w);
         if (pick >= 0) s.chassis = pick, s.variant = defaultVariant(pick);
         std::vector<std::string> vn;
@@ -2635,19 +2709,25 @@ void Shell::instantAction() {
         if (ui_.clicked(w + ".sw") && !ui_.clicked(w + ".sw.chassis") && !ui_.clicked(w + ".sw.variant")) {
             gearSlot_ = gearId, gearNotesScroll_ = 0, back_ = Scr::Instant;
         }
+        return knownThreat ? threat.total : 0;
     };
+    iaEnemies_[0].used = true, iaSquad_[0].used = true;
     ui_.window("ia_player_squad_header");
     ui_.window("ia_enemy_fireteams_header");
+    int squadThreat = 0, enemyThreat = 0;
     for (int i = 0; i < 5; i++)
-        drawSlot("ia_pilot_" + std::to_string(i), i == 0 ? std::string() : "ia_pilot_s" + std::to_string(i), iaSquad_[size_t(i)], i, i > 0);
+        squadThreat += drawSlot("ia_pilot_" + std::to_string(i), "ia_pilot_s" + std::to_string(i), iaSquad_[size_t(i)], i, i > 0);
     for (int i = 0; i < 5; i++)
-        drawSlot("ia_enemy_" + std::to_string(i + 1), "ia_enemy_s" + std::to_string(i + 1), iaEnemies_[size_t(i)], 100 + i, i > 0);
-    iaEnemies_[0].used = true, iaSquad_[0].used = true;
+        enemyThreat += drawSlot("ia_enemy_" + std::to_string(i + 1), "ia_enemy_s" + std::to_string(i + 1), iaEnemies_[size_t(i)], 100 + i, i > 0);
+    ui_.text["ia_player_squad_threat.line"] = "Current Squad Threat = " + std::to_string(squadThreat);
+    ui_.text["ia_enemy_fireteams_threat.line"] = "Current Squad Threat = " + std::to_string(enemyThreat);
+    ui_.window("ia_player_squad_threat");
+    ui_.window("ia_enemy_fireteams_threat");
     // arena and waves
     ui_.window("ia_terrain");
     std::vector<std::string> maps = data_.iaNames;
     if (maps.size() > data_.iaMaps.size()) maps.resize(data_.iaMaps.size());
-    int m = ui_.listbox("ia_terrain.lb", maps, iaMap_, listScroll_, "ia_strctr_lb_item");
+    int m = ui_.listbox("ia_terrain.lb", maps, iaMap_, iaScroll_, "ia_strctr_lb_item");
     if (m >= 0) iaMap_ = m;
     ui_.hidden["ia_fire_teams.ranger"] = true;
     ui_.text["ia_fire_teams.current"] = std::to_string(iaWaves_);
@@ -2657,12 +2737,69 @@ void Shell::instantAction() {
     ui_.window("back");
     ui_.window("low_ia_gear");
     ui_.window("low_launch_ia");
-    if (ui_.clicked("back.back") || (ui_.keyPressed(SDLK_ESCAPE) && !popup_.open)) go(Scr::Single);
-    else if (ui_.clicked("low_ia_gear.btn")) back_ = Scr::Instant, go(Scr::Gear);
+    if (ui_.clicked("back.back") || (ui_.keyPressed(SDLK_ESCAPE) && !popup_.open)) {
+        saveInstantSetup();
+        go(Scr::Single);
+    } else if (ui_.clicked("low_ia_gear.btn")) back_ = Scr::Instant, go(Scr::Gear);
     else if (ui_.clicked("low_launch_ia.btn")) launch();
 }
 
 // ---------------------------------------------------------------- saves
+void Shell::loadInstantSetup() {
+    std::ifstream file(app_.prefDir + "instant-action.txt");
+    int version, waves;
+    std::string arena;
+    if (!(file >> version >> waves >> std::quoted(arena)) || version != 1) return;
+    auto squad = iaSquad_, enemies = iaEnemies_;
+    for (auto* slots : {&squad, &enemies}) {
+        for (auto& slot : *slots) {
+            int used;
+            std::string chassis, variant, refit, restat;
+            if (!(file >> used >> std::quoted(chassis) >> std::quoted(variant) >> std::quoted(refit) >> std::quoted(restat))) return;
+            slot.used = used != 0;
+            const Chassis* definition = data_.findChassis(chassis);
+            if (!definition) continue;
+            slot.chassis = definition->index;
+            slot.variant = defaultVariant(slot.chassis);
+            const auto& variants = definition->variants;
+            const auto match = std::find_if(variants.begin(), variants.end(), [&](const Variant& v) {
+                return !v.hidden && lower(v.name) == lower(variant);
+            });
+            if (match != variants.end()) {
+                slot.variant = int(match - variants.begin());
+                applyRefit(slot, refit);
+                applyRestat(slot, restat);
+            }
+        }
+        slots->front().used = true;
+    }
+    iaSquad_ = std::move(squad);
+    iaEnemies_ = std::move(enemies);
+    const auto map = std::find(data_.iaMaps.begin(), data_.iaMaps.end(), arena);
+    if (map != data_.iaMaps.end()) iaMap_ = iaScroll_ = int(map - data_.iaMaps.begin());
+    iaWaves_ = std::clamp(waves, 1, 10);
+}
+
+void Shell::saveInstantSetup() const {
+    const std::string path = app_.prefDir + "instant-action.txt";
+    const std::string pending = path + "." + std::to_string(SDL_GetPerformanceCounter()) + ".tmp";
+    std::ofstream file(pending);
+    if (!file) return;
+    const std::string arena = size_t(iaMap_) < data_.iaMaps.size() ? data_.iaMaps[size_t(iaMap_)] : std::string{};
+    file << 1 << ' ' << iaWaves_ << ' ' << std::quoted(arena) << '\n';
+    for (const auto* slots : {&iaSquad_, &iaEnemies_})
+        for (const auto& slot : *slots)
+            file << int(slot.used) << ' ' << std::quoted(slotChassisName(slot)) << ' ' << std::quoted(slotVariantName(slot)) << ' '
+                 << std::quoted(refitString(slot)) << ' ' << std::quoted(restatString(slot)) << '\n';
+    file.close();
+    std::error_code error;
+    if (file) std::filesystem::rename(pending, path, error);
+    if (!file || error) {
+        SDL_Log("Unable to save Instant Action setup");
+        std::filesystem::remove(pending, error);
+    }
+}
+
 std::string Shell::campaignDestination() const {
     return result_.outcome == MissionResult::Alternate && !msn_.altId.empty() ? msn_.altId : msn_.nextId;
 }

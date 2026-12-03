@@ -119,8 +119,8 @@ bool Combat::init(const FileSystem& fs, Scene& scene, const GearDef& def, int pl
     return true;
 }
 
-// Loadout from the gear's hardpoints (shell variants override this once the shell is ported).
-std::vector<Loadout> Combat::buildLoadout(const GearDef& def) {
+// Loadout from the authored hardpoints. The shell can replace it with the selected variant.
+std::vector<Loadout> Combat::buildLoadout(const GearDef& def, bool playerFallback) {
     std::vector<Loadout> out;
     for (auto& hp : def.hardpoints) {
         if (hp.weapon == 0xc1) {
@@ -140,21 +140,25 @@ std::vector<Loadout> Combat::buildLoadout(const GearDef& def) {
                 break;
             }
     }
-    if (out.empty())
+    if (out.empty() && playerFallback)
         for (auto& w : weapons_)
             if (w.name == "LAC") out.push_back({&w, 1, w.ammunition, 0});
     return out;
 }
 
-void Combat::setLoadout(int object, const std::vector<std::pair<int, int>>& weapons) {
+void Combat::setLoadout(int object, const std::vector<std::pair<int, int>>& weapons, const std::vector<int>* startingAmmo) {
     auto it = units_.find(object);
     if (it == units_.end()) return;
     std::vector<Loadout> out;
-    for (auto& [slot, idx] : weapons)
+    for (size_t i = 0; i < weapons.size(); ++i) {
+        const auto& [slot, idx] = weapons[i];
         if (idx >= 0 && size_t(idx) < weapons_.size()) {
             const WeaponDef& w = weapons_[size_t(idx)];
-            out.push_back({&w, slot, w.ammunition > 0 ? w.ammunition : -1, 0});
+            const int limit = startingAmmo && i < startingAmmo->size() ? (*startingAmmo)[i] : -1;
+            const int ammo = limit >= 0 ? limit : (w.ammunition > 0 ? w.ammunition : -1);
+            out.push_back({&w, slot, ammo, 0, 0, limit});
         }
+    }
     if (out.empty()) return;
     // ranged weapons first: melee weapons share a hand with a gun and are the last resort
     it->second.first = out.front().def;  // +0xb88 keeps the placement order (FUN_1004f730)
@@ -210,7 +214,7 @@ void Combat::setStats(int object, int armor, int fireControl) {
 
 void Combat::addUnit(int object, const GearDef& def) {
     Unit u;
-    u.loadout = buildLoadout(def);
+    u.loadout = buildLoadout(def, object == playerObject_);
     u.first = u.loadout.empty() ? nullptr : u.loadout.front().def;
     u.broken.assign(u.loadout.size(), false);
     resetWeaponSelection(u);
@@ -850,8 +854,9 @@ bool Combat::resupply(int object) {
     if (it == units_.end() || it->second.hp <= 0) return false;
     bool changed = false;
     for (auto& weapon : it->second.loadout) {
-        if (weapon.ammo < 0 || weapon.ammo >= weapon.def->ammunition) continue;
-        weapon.ammo = std::min(weapon.ammo + 5, weapon.def->ammunition);
+        const int capacity = weapon.ammoLimit >= 0 ? weapon.ammoLimit : weapon.def->ammunition;
+        if (weapon.ammo < 0 || weapon.ammo >= capacity) continue;
+        weapon.ammo += std::min(5, capacity - weapon.ammo);
         weapon.cooldown = 0.f;
         changed = true;
     }
@@ -1313,7 +1318,24 @@ void Combat::update(float dt) {
     }
 }
 
-void Combat::draw() {
+void Combat::draw(bool cockpitWeapon) {
+    if (cockpitWeapon) {
+        const auto it = units_.find(playerObject_);
+        if (it != units_.end() && it->second.hp > 0 && !it->second.loadout.empty()) {
+            const auto& weapons = it->second.loadout;
+            const size_t selected = size_t(it->second.selected);
+            const Loadout* hand = selected < weapons.size() && weapons[selected].slot == 1 ? &weapons[selected] : nullptr;
+            if (!hand) {
+                auto heldWeapon = std::find_if(weapons.begin(), weapons.end(), [](const Loadout& item) {
+                    return item.slot == 1 && item.def->type != 2;
+                });
+                if (heldWeapon != weapons.end()) hand = &*heldWeapon;
+            }
+            Mat4 mount;
+            if (hand && !hand->def->geometry.empty() && scene_->frameWorldMatrix(playerObject_, "hp1", mount))
+                if (GpuMesh* mesh = scene_->extraModel(hand->def->geometry.front())) scene_->drawExtra(mesh, mount, true);
+        }
+    }
     for (auto& s : shots_) {
         if (s.beam) scene_->drawExtra(beam_, along(s.pos, s.vel, length(s.vel), 0.25f), false, 0.8f);
         else scene_->drawExtra(tracer_, along(s.pos - normalize(s.vel) * 3.f, s.vel, 3.f, 0.18f), false);

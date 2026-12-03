@@ -21,7 +21,7 @@ public:
     Scene(const FileSystem& fs, Renderer& r) : fs_(fs), r_(r) {}
     // `prepare` runs on the parsed mission before anything is built (gear swaps, squad mates).
     bool load(const std::string& missionName, std::string* err, const std::function<void(Mission&)>& prepare = nullptr);
-    void render(const FrameParams& base);
+    void render(const FrameParams& base, bool terrainView = false);
     FrameParams frameDefaults() const;
     const Mission& mission() const { return mission_; }
     Mission& missionRW() { return mission_; }  // definitions added at run time (instant-action waves)

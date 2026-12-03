@@ -41,6 +41,7 @@ struct Pilot {
     std::string name, fullName, chr, voice, portrait;  // portrait "SPPXKAGU.TGA" (U/M/D states)
     std::string chassis, variant, bio;                  // favourite gear
 };
+struct MissionListEntry { std::string id, title; };
 struct VarWeapon { int slot; std::string wpn; int tableId = -1; float ammo = 0; };  // hardpoint (1..9), weapon file
                                                                                      // (index in WPINVTRY), WPNTABLE id, rounds
 // A variant's construction record (.VAR, FUN_100c5420): weapons plus the stats and perk / flaw bit fields that the
@@ -59,6 +60,7 @@ public:
     std::vector<Chassis> chassis;
     std::vector<Pilot> pilots;
     std::vector<std::string> weaponFiles;  // MstrWpns order
+    std::vector<MissionListEntry> trainingMissions;
     std::vector<std::string> iaMaps, iaNames;  // instant action arenas: mission ids and names
     const Chassis* findChassis(const std::string& name) const;
     const Pilot* findPilot(const std::string& name) const;
@@ -85,6 +87,7 @@ public:
     std::map<std::string, std::pair<int, float>> wpnInfo;  // .WPN file -> WPNTABLE id, stock rounds
     float perkCost(int id, float R, float h, int S, int crew, int passengers, bool limited, int wpnCount) const;
     int weaponIndex(const std::string& wpn) const;
+    int startingRounds(const VarWeapon& weapon) const;
     std::string text(const std::string& file) const;  // a plain text file ("" if missing)
     bool hasMovie(const std::string& name) const;
 };
