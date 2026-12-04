@@ -1,0 +1,23 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Heavy Gear II",
+  "wikidata": "Q2283875",
+  "system": "PC (Windows)",
+  "type": "port",
+  "original": {
+    "revision": "1999 Windows retail CD"
+  },
+  "project": "Heavy Gear II Port",
+  "status": "released",
+  "targets": ["Windows", "Linux", "macOS"],
+  "toolchain": "SDL3",
+  "approach": "Native C++17 source port based on reverse engineering the Windows game binaries.",
+  "maintainers": [
+    { "name": "BatMahn", "link": "https://github.com/BatMahn" }
+  ],
+  "links": [
+    { "label": "Releases", "url": "https://github.com/BatMahn/HeavyGear2-Port/releases" },
+    { "label": "Game data setup", "url": "https://github.com/BatMahn/HeavyGear2-Port/blob/main/README.md#setting-up-the-game-folder" }
+  ],
+  "notes": "Requires game data copied from the original Windows CD. Campaign, historical, training, Instant Action, and LAN multiplayer are available. Work on parity with the retail game continues."
+}
