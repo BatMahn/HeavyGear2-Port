@@ -86,6 +86,7 @@ public:
     // Whether `target` shows up for `viewer`'s sensors right now (FUN_100ba1c0): its concealment (halved while its
     // sensors are active) within its sensor signal (+0xc50).
     bool exposed(int target) const;
+    bool visualContact(int observer, int target) const;
     float signal(int object) const { auto it = units_.find(object); return it == units_.end() ? 0.f : it->second.sens.signal; }
     // Raise the unit's sensor signal by `add` through its filter (FUN_100b8220 +0.25 near shot, FUN_100b82a0 +0.85 hit).
     void reveal(int object, float add);
@@ -125,6 +126,7 @@ public:
     // test hook (HG2_WEAPON): arm the player's selected slot with the named MstrWpns weapon, unlimited ammo
     bool testWeapon(const std::string& name);
     void nextWeapon();
+    const WeaponDef* selectedPlayerWeapon() const;
     bool changeHandWeapon();
     bool pickUpOrDropWeapon(const Vec3& position);
     void cycleGrenade();
@@ -133,7 +135,7 @@ public:
     // Fire the shooter's selected weapon from `muzzle` toward `aim` (world point). False if not ready / empty.
     bool fire(const Vec3& muzzle, const Vec3& aim, FiredShot* shot = nullptr) { return fire(playerObject_, muzzle, aim, shot); }
     bool fire(int shooter, const Vec3& muzzle, const Vec3& aim, FiredShot* shot = nullptr);
-    // The unit `shooter` is aiming at; guided missiles (AAM, AGM, ATM, HATM) home on it.
+    // The unit `shooter` is aiming at; guided missiles (AAM, ABM, AGM, ATM, HATM) home on it.
     void setAimTarget(int shooter, int target) { aimTarget_[shooter] = target; }
     bool replayFire(int shooter, const Vec3& muzzle, const Vec3& aim, const FiredShot& shot);
     float range(int shooter) const;
@@ -185,7 +187,7 @@ public:
     // Damage taken by mission objects (index -> damage) and destruction callbacks.
     std::vector<float> damage;
     std::vector<int> destroyed;  // objects destroyed since last drain
-    struct Hit { int victim, shooter, level; };
+    struct Hit { int victim, shooter, level, damageEvent = 0; };
     std::vector<Hit> hits;       // hits since last drain
     // Rounds sharing a unit's 32 m collision cell this frame (the collision sweep FUN_100a11b0 calls every object
     // of the cell's lists with vtable +0xc4 for a round, before any box test): drained by the game into the AI.
@@ -205,6 +207,8 @@ public:
     float regionHealth(int object, char region) const;
     float mobility(int object) const;      // Movement left after criticals / the original Movement (vmax scales with it)
     int maneuverNow(int object) const;     // Maneuverability after criticals (+0xbf4); 0x7fff for non-units
+    int fireControl(int object) const;     // Current rating, including fire-control criticals.
+    Vec3 velocity(int object) const;
     // Knock-downs from criticals (0x80000, FUN_10062430: ECY trigger 0x13 or 0x14) waiting for the unit's body.
     int takeKnock(int object) { auto it = units_.find(object); if (it == units_.end()) return 0; int k = it->second.knock; it->second.knock = 0; return k; }
     bool weaponBroken(int object, int index) const;
@@ -241,7 +245,8 @@ private:
         const WeaponDef* def;
         bool beam;
         int shooter;
-        int target = -1;     // guided missiles home on it while the shooter's radar isn't jammed (FUN_100e62b0)
+        int target = -1;     // guided projectiles use the shooter's target
+        float guidanceLeft = 3.f;  // seconds of terminal guidance for a guided mortar
         int trail = 0;       // attached trail effect (Particles handle), 0 if none
     };
     std::map<int, int> aimTarget_;
@@ -274,13 +279,14 @@ private:
             double signal = 0, signal1 = 0;  // +0xc50 (filter +0xc38: y = 0.25 x + 0.75 y)
             uint8_t memory[32] = {};  // per team, refreshed to 15 when sensed, including free-for-all pilots
             uint32_t seenBy = 0;      // per team, detected
+            std::vector<int> visualContacts;  // this sensor sweep, in object order
             float sweep = 0;          // radar +0x738 against the 0.2 s period +0x734
             uint8_t off = 0;          // sub-sensors knocked out (FUN_10119820): 1 visual 2 ultrasonic 4 motion 8 magnetic 16 radar
             bool damaged = false;     // the SENSORS display blinks (+0x179)
             bool jammed = false;      // radar +0x775
             bool ecmOn = false;       // ECM device +0x178
             float ecmCharge = 30.f;   // +0x1e8
-            Vec3 lastPos;
+            Vec3 lastPos, velocity;
             bool havePos = false;
             float speed = 0;
             float reach = 300.f;

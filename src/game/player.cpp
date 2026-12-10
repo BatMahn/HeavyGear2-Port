@@ -150,6 +150,21 @@ bool Player::knockedDown() const {
     return false;
 }
 
+void Player::scriptTeleport(const Vec3& position) {
+    teleport(position);
+    halt();
+    // The old support and collision contacts belong to the former placement.
+    contacts_.clear();
+    supportN_ = Vec3(0, 1, 0);
+    if (scene_ && object_ >= 0) scene_->setObjectPosition(object_, pos_);
+}
+
+void Player::scriptOrientation(float yaw, float pitch, float roll) {
+    setYaw(yaw);
+    setTilt(pitch, roll);
+    if (scene_ && object_ >= 0) scene_->setObjectPose(object_, pos_, yaw_, set_, frame_, pitch_, roll_);
+}
+
 void Player::revive(const Vec3& spawn) {
     teleport(spawn);
     crippled_ = crippleWant_ = false, impact_ = 0;

@@ -19,6 +19,7 @@ struct Settings {
     Bindings bindings;           // the controls screen's bindings (Defaults.dft until changed)
     int particles = 2;           // the original's particle detail: 0 low, 1 medium, 2 high
     bool fullscreen = false;
+    bool trilinear = true;      // interpolate between mip levels on mission geometry
     int msaa = 4;                // anti-aliasing samples: 1 (off), 2, 4, 8
     int movieFilter = 0;         // full-screen movies: 0 off, 1 CRT, 2 interlaced
     bool movie43 = true;         // show the movies on a 4:3 screen (as the original did), not filling the window

@@ -10,7 +10,10 @@ installation needed).
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
-## Status (v0.32.0)
+## Status (v0.32.1)
+
+This release fixes single-player mission triggers, squad and patrol behavior, projectile guidance, dialog timing,
+and save reliability. Graphics Options also restores the trilinear filtering switch for terrain and models.
 
 The game now starts in the original shell, drawn from the game's own layouts and artwork:
 

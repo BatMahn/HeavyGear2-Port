@@ -14,6 +14,9 @@
 namespace hg2 {
 
 namespace {
+constexpr float kRightAngle = 1.5707963267949f;
+constexpr float kProjectileGravity = 20.f;  // DAT_10163ae8
+
 // Weapon effect tables, filled once by FUN_100e4ca0. An ammo class byte c (a projectile's +0x1d8, from the weapon's
 // Trail_Effect; the artillery shell sets 0x1f) is read as row c / 10 and size c % 10 (S, M, L); anything past
 // row 7 or size 2 falls back to row 0. Each row (0x1026935c, 8 bytes) holds the trail colour, the trail row and the
@@ -280,6 +283,16 @@ int Combat::maneuverNow(int object) const {
     return it == units_.end() ? 0x7fff : it->second.maneuverNow;
 }
 
+int Combat::fireControl(int object) const {
+    const auto it = units_.find(object);
+    return it == units_.end() ? -5 : it->second.fireControl;
+}
+
+Vec3 Combat::velocity(int object) const {
+    const auto it = units_.find(object);
+    return it == units_.end() ? Vec3{} : it->second.sens.velocity;
+}
+
 bool Combat::weaponBroken(int object, int index) const {
     auto it = units_.find(object);
     return it != units_.end() && index >= 0 && size_t(index) < it->second.broken.size() && it->second.broken[size_t(index)];
@@ -437,6 +450,14 @@ bool Combat::testWeapon(const std::string& name) {
         }
     return false;
 }
+const WeaponDef* Combat::selectedPlayerWeapon() const {
+    const auto it = units_.find(playerObject_);
+    if (it == units_.end()) return nullptr;
+    const Unit& u = it->second;
+    if (u.selected < 0 || size_t(u.selected) >= u.loadout.size()) return nullptr;
+    return u.loadout[size_t(u.selected)].def;
+}
+
 void Combat::nextWeapon() {
     auto& u = units_[playerObject_];
     const int count = int(u.loadout.size());
@@ -606,16 +627,31 @@ int Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const 
         return -1;
     }
     const bool thrown = w.type == 3 || w.type == 7 || w.type == 0x84;
-    float speed = thrown ? std::max(1.f, w.velocity) : std::max(60.f, w.velocity);
-    if (thrown && !space_)
-        dir = normalize(dir + Vec3(0, 0.40f, 0));
-    Shot sh{muzzle, dir * speed, thrown ? 4.f : range / speed, &w, false, shooter};
+    const bool indirect = !multiplayer && w.indirectLauncher();
+    const float speed = std::max(thrown || indirect ? 1.f : 60.f, w.velocity);
+    if (thrown && !space_) dir = normalize(dir + Vec3(0, 0.40f, 0));
+    if (indirect && w.mortarAngle != 0.f) {
+        // MstrWpns stores mortar elevation as negative pitch (0x152).
+        const float horizontal = std::hypot(dir.x, dir.z);
+        if (horizontal > 0.001f) {
+            const float pitch = std::clamp(std::atan2(dir.y, horizontal) - w.mortarAngle * (kRightAngle / 90.f), -kRightAngle, kRightAngle);
+            const float scale = std::cos(pitch) / horizontal;
+            dir = Vec3(dir.x * scale, std::sin(pitch), dir.z * scale);
+        }
+    }
+    float lifetime = thrown ? 4.f : range / speed;
+    // The range does not cut a ballistic shell short while it is still in the air.
+    if (indirect && !space_) lifetime = std::max(lifetime, 2.f * std::max(0.f, dir.y * speed) / kProjectileGravity + 1.f);
+    Shot sh{muzzle, dir * speed, lifetime, &w, false, shooter};
     // guided missiles take the shooter's target (the user's HUD target, an AI's brain target) and home on it while
     // the shooter's radar isn't jammed (FUN_100e62b0); there is no lock roll
-    if (target >= 0 && target != shooter && alive(target) &&
-        (w.name == "AAM" || w.name == "AGM" || w.name == "ATM" || w.name == "HATM")) {
-        sh.target = target;
-        sh.life *= 1.3f;
+    if (target >= 0 && target != shooter && alive(target)) {
+        if (w.guidedMissile()) {
+            sh.target = target;
+            sh.life *= 1.3f;
+        } else if (!multiplayer && w.guidedMortar()) {
+            sh.target = target;
+        }
     }
     if (explosive(w)) sh.trail = startTrail(std::max(0, w.trailEffect), muzzle);
     shots_.push_back(sh);
@@ -721,9 +757,11 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
     auto u = units_.find(object);
     if (u == units_.end()) {
         auto st = structure_.find(object);
-        if (st != structure_.end()) {  // buildings: structure points
-            hits.push_back({object, shooter, 2});
-            if (st->second > 0 && (st->second -= d) <= 0) destroyObject(object, p);
+        if (st != structure_.end() && st->second > 0) {
+            // FUN_1006c421 reports severity against the structure's remaining hit points.
+            const int damageEvent = d > st->second * 0.25f ? 4 : d > st->second * 0.125f ? 3 : 2;
+            hits.push_back({object, shooter, 2, damageEvent});
+            if ((st->second -= d) <= 0) destroyObject(object, p);
         }
         // (a unit-class object without a definition can't exist in the original - every object is built from one -
         // so the port's old 600-damage kill for those is gone; they just take no damage)
@@ -737,6 +775,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
         return;
     }
     int level = 2;
+    int damageEvent = 0;
     bool finished = false;  // FUN_10062980 already ran for this hit
     if (!un.invincible) {
         // FUN_100f3630: the hit's direction against the unit's axes; within 60 deg of its fore-aft axis it is a
@@ -769,6 +808,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
         uint32_t crit = 0;
         if (!un.armoured) {
             lost = d;
+            damageEvent = 2;
         } else {
             // FUN_100618a0 / FUN_10058fd0: D >= 6A destroys, >= 3A heavy, >= 2A medium, >= 0.2A light
             const int sev = d >= 6.f * A ? 6 : d >= 3.f * A ? 3 : d >= 2.f * A ? 2 : d >= 0.2f * A ? 1 : 0;
@@ -789,9 +829,17 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
             // haywire (damage word bit 0x40, FUN_10063460): unless Haywire Resistant (perk bit 17), another critical
             // roll, and a third with flaw bit 27
             if (haywire && un.gear && !(un.perks >> 17 & 1) && !kill) {
-                applyCritical(object, un, criticalRoll(object, un, float(sev), mask), kill);
-                if ((un.flaws >> 27 & 1) && !kill) applyCritical(object, un, criticalRoll(object, un, float(sev), mask), kill);
+                crit = criticalRoll(object, un, float(sev), mask);
+                applyCritical(object, un, crit, kill);
+                if ((un.flaws >> 27 & 1) && !kill) {
+                    crit = criticalRoll(object, un, float(sev), mask);
+                    applyCritical(object, un, crit, kill);
+                }
             }
+            // FUN_1006390c / FUN_10059741 store a script event only when the critical roll reports damage.
+            if (crit & 0x10000000u) damageEvent = 2;
+            else if (crit & 0x20000000u) damageEvent = 3;
+            else if (crit & 0x40000000u) damageEvent = 4;
             lost = hp0 - un.hp;
             un.hp = hp0;
             // FUN_10062430 -> FUN_10062980: destroyed (0x100000) and the fatal cockpit roll finish the gear now, the
@@ -803,7 +851,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
                 finishGear(object, un, p, later, kill);
                 finished = true;
                 if (!kill) {
-                    hits.push_back({object, shooter, level});
+                    hits.push_back({object, shooter, level, damageEvent});
                     hitsBy[shooter]++;
                     return;
                 }
@@ -827,7 +875,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
         }
         if (un.hp > 0 && before > un.maxHp * 0.5f && un.hp <= un.maxHp * 0.5f) damaged.push_back(object);
     }
-    hits.push_back({object, shooter, level});
+    hits.push_back({object, shooter, level, damageEvent});
     hitsBy[shooter]++;
     if (un.hp <= 0 && un.gear && !finished && !un.ejected && un.dying < 0) {
         // armour worn to nothing: the next hit is a 0x100000 in the original (D >= 6 x 0); finish it the same way
@@ -1259,7 +1307,8 @@ void Combat::update(float dt) {
         Shot& s = shots_[i];
         s.life -= dt;
         bool dead = s.life <= 0;
-        if (!s.beam && !dead && s.target >= 0 && !radarJammed(s.shooter) && alive(s.target)) {  // guided: turn towards the target
+        if (!s.beam && !dead && s.target >= 0 && s.def->guidedMissile() &&
+            !radarJammed(s.shooter) && alive(s.target)) {
             Vec3 tp;
             if (scene_->objectPosition(s.target, tp)) {
                 tp.y += 3.f;
@@ -1272,7 +1321,23 @@ void Combat::update(float dt) {
         if (!s.beam && dead && explosive(*s.def)) impact(s.pos, *s.def, -1, s.shooter, 1.f, true);  // end of flight
         if (!s.beam && !dead) {
             const bool thrown = s.def->type == 3 || s.def->type == 7 || s.def->type == 0x84;
-            if (thrown && !space_) s.vel.y -= 20.f * dt;
+            // The mortar and grenade launcher shell update (FUN_100e7910) applies gravity on the ground.
+            if (!space_ && (thrown || (!multiplayer && s.def->indirectLauncher()))) s.vel.y -= kProjectileGravity * dt;
+            if (!space_ && s.target >= 0 && s.def->guidedMortar() && s.vel.y < 4.f) {
+                // FUN_100e7fd0 regulates the descent. The round loses guidance after three seconds
+                // or if the shooter is jammed during its terminal approach.
+                s.guidanceLeft -= dt;
+                Vec3 target;
+                if (s.guidanceLeft <= 0.f || radarJammed(s.shooter) || !alive(s.target) ||
+                    !scene_->objectCenter(s.target, target)) {
+                    s.target = -1;
+                } else {
+                    const float speed = length(s.vel);
+                    const Vec3 direction = normalize(s.vel);
+                    const Vec3 towardTarget = normalize(target - s.pos);
+                    s.vel = normalize(direction + (towardTarget - direction) * std::min(1.f, 0.5f * dt)) * speed;
+                }
+            }
             Vec3 next = s.pos + s.vel * dt;
             // near misses: every unit whose 32 m cell (FUN_100a48c0: x 0.5 >> 4 on the terrain grid) the round's
             // step touches, its shooter aside
@@ -1406,7 +1471,7 @@ void Combat::blast(const Vec3& p, float radius, float damage, int object) {
 void Combat::updateShells(float dt) {
     for (size_t i = 0; i < shells_.size();) {
         Shell& s = shells_[i];
-        s.vel.y -= 20.f * dt;  // FUN_100e7910: 20 m/s^2
+        s.vel.y -= kProjectileGravity * dt;  // FUN_100e7910: 20 m/s^2
         Vec3 next = s.pos + s.vel * dt;
         if (particles && s.trail) particles->move(s.trail, s.pos, s.vel);
         float tg = scene_->terrainRay(s.pos, next), to;
@@ -1488,6 +1553,13 @@ bool Combat::detectedBy(int object, int team) const {
     return it != units_.end() && (it->second.sens.seenBy >> teamSlot(team) & 1);
 }
 
+bool Combat::visualContact(int observer, int target) const {
+    auto it = units_.find(observer);
+    if (it == units_.end()) return false;
+    const auto& contacts = it->second.sens.visualContacts;
+    return std::binary_search(contacts.begin(), contacts.end(), target);
+}
+
 void Combat::toggleEcm(int object) {
     // FUN_10110e60 (the ECM Enable key, through the SENSORS gadget's +0xe0): only a gear built with ECM has the device
     auto it = units_.find(object);
@@ -1545,7 +1617,11 @@ void Combat::updateSensors(float dt) {
         u.sens.signal *= decay;
         Vec3 p;
         if (scene_->objectPosition(obj, p)) {
-            if (u.sens.havePos && dt > 0) u.sens.speed = length(p - u.sens.lastPos) / dt;
+            if (u.sens.havePos && dt > 0) {
+                const Vec3 movement = p - u.sens.lastPos;
+                u.sens.velocity = movement * (1.f / dt);
+                u.sens.speed = length(movement) / dt;
+            }
             u.sens.lastPos = p, u.sens.havePos = true;
         }
     }
@@ -1595,9 +1671,13 @@ void Combat::updateSensors(float dt) {
             if (v < defect * 2) deep = v;
             if (deep > 0) vs.jammed = true;
         }
-        if (vs.off & 16) continue;  // the radar itself is out: no sweep
+        if (vs.off & 16) {
+            vs.visualContacts.clear();
+            continue;
+        }
         if ((vs.sweep += dt) < 0.2f) continue;  // +0x734: a sweep every 0.2 s
         vs.sweep = 0;
+        vs.visualContacts.clear();
         const int tv = objs[size_t(vo)].team, slot = teamSlot(tv);
         const uint32_t bit = 1u << slot;
         const int S = std::min(V.sensors, 5);
@@ -1635,7 +1715,10 @@ void Combat::updateSensors(float dt) {
             c = std::max(0.f, c);
             // visual (FUN_10110070), not while the user's radar is jammed
             if (S >= -4 && !(vs.off & 1) && !(user && vs.jammed)) do {
-                if (user && (ts.seenBy & bit) && ts.memory[slot]) break;  // already on the user's scope
+                if (user && (ts.seenBy & bit) && ts.memory[slot]) {
+                    if (!multiplayer) vs.visualContacts.push_back(to);
+                    break;  // FUN_101100c9 reuses a contact already on the user's scope.
+                }
                 if (d2 > clip2) break;
                 float r = 0.75f * d2 / 160000.f, lt = user ? light : 0.f;
                 float fogT = user && fog && d2 > fogMin2 ? (d2 - fogMin2) * fogK * fogFar : 0.f;
@@ -1655,7 +1738,15 @@ void Combat::updateSensors(float dt) {
                     SDL_Log("vis %d->%d d %.0f axis %.2f,%.2f,%.2f cone %.2f los %.2f", vo, to, dl, fwd.x, fwd.y, fwd.z, dot(dv * (1.f / dl), fwd),
                             scene_->terrainRay(vs.lastPos + Vec3(0, 3, 0), ts.lastPos + Vec3(0, 3, 0)));
                 if (dot(dv * (1.f / dl), fwd) <= 0.707f) break;  // DAT_1014c780, the full 3D direction
-                if (scene_->terrainRay(vs.lastPos + Vec3(0, 3, 0), ts.lastPos + Vec3(0, 3, 0)) <= 0.98f) break;
+                const Vec3 from = vs.lastPos + Vec3(0, 3, 0), toPos = ts.lastPos + Vec3(0, 3, 0);
+                if (scene_->terrainRay(from, toPos) <= 0.98f) break;
+                if (!multiplayer) {
+                    // The visual sensor calls the owner's sight test (+0x140) before revealing the contact.
+                    float fraction;
+                    const int blocker = scene_->raycast(from, toPos, vo, fraction);
+                    if (blocker >= 0 && blocker != to) break;
+                    vs.visualContacts.push_back(to);
+                }
                 float sig = 1.f - (r + lt);
                 ts.memory[slot] = 15;
                 if (!other) break;

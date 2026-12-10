@@ -252,7 +252,12 @@ std::shared_ptr<Audio::Clip> Audio::clip(const std::string& name) {
     if (it != cache_.end()) return it->second;
     std::shared_ptr<Clip> c;
     Bytes b;
-    if (fs_->read(key, b)) {
+    bool found = fs_->read(key, b);
+    // The shell layouts spell these sounds out, while hg2shell.prj uses their DOS 8.3 names.
+    if (!found && key.size() > 12 && key.compare(key.size() - 4, 4, ".WAV") == 0 &&
+        key.find_first_of("/\\") == std::string::npos)
+        found = fs_->shell().read(key.substr(0, 8) + ".WAV", b);
+    if (found) {
         SDL_AudioSpec spec;
         Uint8* buf = nullptr;
         Uint32 len = 0;
@@ -489,16 +494,18 @@ bool Audio::dialogPlaying() {
 void Audio::stopAll() {
     std::lock_guard<std::mutex> g(mutex_);
     dialog_.clear();
+    dialogDelay_ = 0.f;
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return !v.music; }), voices_.end());
 }
 
 void Audio::flushDialog() {
     std::lock_guard<std::mutex> g(mutex_);
     dialog_.clear();
+    dialogDelay_ = 0.f;
     voices_.erase(std::remove_if(voices_.begin(), voices_.end(), [](const Voice& v) { return v.dialog; }), voices_.end());
 }
 
-void Audio::queueDialog(const std::string& wav) {
+void Audio::queueDialog(const std::string& wav, float postDelay) {
     // "redbkNNN.wav" is a music cue (CD audio track NNN), not a file
     std::string l = lower(wav);
     if (getenv("HG2_DEBUG")) SDL_Log("dialog queued: %s", wav.c_str());
@@ -506,11 +513,14 @@ void Audio::queueDialog(const std::string& wav) {
         playTrack(atoi(l.c_str() + 5));
         return;
     }
+    if (wav.empty()) return;
     std::lock_guard<std::mutex> g(mutex_);
-    dialog_.push_back(wav);
+    // FUN_10133c70 / FUN_10133d70 share 16 slots, including the active line and its post-clip delay.
+    const bool active = dialogDelay_ > 0.f || std::any_of(voices_.begin(), voices_.end(), [](const Voice& v) { return v.dialog; });
+    if (dialog_.size() + size_t(active) < 16) dialog_.push_back({wav, std::max(0.f, postDelay)});
 }
 
-void Audio::update() {
+void Audio::update(float dt) {
     if (!stream_) return;
     if (musicOn_ && !tracks_.empty()) {
         bool playing;
@@ -539,17 +549,20 @@ void Audio::update() {
             }
         }
     }
-    std::string next;
+    DialogLine next;
     {
         std::lock_guard<std::mutex> g(mutex_);
-        bool speaking = std::any_of(voices_.begin(), voices_.end(), [](const Voice& v) { return v.dialog; });
-        if (speaking || dialog_.empty()) return;
-        next = dialog_.front();
+        const bool speaking = std::any_of(voices_.begin(), voices_.end(), [](const Voice& v) { return v.dialog; });
+        if (speaking || effectsPaused_) return;
+        dialogDelay_ = std::max(0.f, dialogDelay_ - dt);
+        if (dialogDelay_ > 0.f || dialog_.empty()) return;
+        next = std::move(dialog_.front());
         dialog_.pop_front();
     }
-    auto c = clip(next);
+    auto c = clip(next.wav);
     if (!c) return;
     std::lock_guard<std::mutex> g(mutex_);
+    dialogDelay_ = next.postDelay;
     voices_.push_back({c, 0, 1.f, 1.f, true});
 }
 

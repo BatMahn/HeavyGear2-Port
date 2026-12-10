@@ -67,6 +67,7 @@ public:
     void endFrame();
     // Anti-aliasing: 1 (off), 2, 4 or 8 samples; applied from the next frame, clamped to what the GPU supports.
     void setSamples(int n) { wantSamples_ = n < 2 ? 1 : n; }
+    void setTrilinear(bool on) { trilinear_ = on; }
     int samples() const { return samples_; }
     // 2D overlay (HUD) in pixel coordinates, drawn last. Call before beginFrame each frame.
     void setOverlay(const std::vector<Vertex>& verts) { overlay_ = verts, overlayBatches_.clear(); }
@@ -122,6 +123,9 @@ private:
     int font_ = -1;
     SDL_GPUSampler* sampler_ = nullptr;
     SDL_GPUSampler* clampSampler_ = nullptr;
+    SDL_GPUSampler* nearestMipSampler_ = nullptr;
+    SDL_GPUSampler* nearestMipClampSampler_ = nullptr;
+    bool trilinear_ = true;
     SDL_GPUTexture* depth_ = nullptr;
     SDL_GPUTexture* msaaColor_ = nullptr;  // multisampled scene target, resolved into the swapchain
     int samples_ = 1, wantSamples_ = 1, msaaW_ = 0, msaaH_ = 0;

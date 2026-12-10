@@ -3,7 +3,7 @@
 # SDL3 and zlib are taken from the system when found, otherwise downloaded and built
 # (HG2_FETCH_DEPS=ON forces the download, which is what the release workflow does).
 cmake_minimum_required(VERSION 3.21)
-project(hg2port VERSION 0.32.0 LANGUAGES C CXX)
+project(hg2port VERSION 0.32.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -89,4 +89,4 @@ else()
 endif()
 
 install(TARGETS hg2 hg2extract BUNDLE DESTINATION . RUNTIME DESTINATION .)
-install(FILES README.md DESTINATION .)
+install(FILES README.md CHANGELOG.md third_party/indeo5/COPYING.LGPLv2.1 DESTINATION .)

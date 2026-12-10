@@ -5,6 +5,48 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## 0.32.1 - 2026-12-10
+
+### Single-player missions
+
+- Mission checkpoints use their authored arrival radii, mark completed waypoints, and send the arrival event to the
+  appropriate script. A squad member can reach a checkpoint when the mission allows it. Artillery designation records
+  the ALPHA waypoint while preserving the selected NAV.
+- Scripted ground units approach the appropriate route entry and keep following the route until it ends, a new order
+  replaces it, or movement is blocked. Path completion and failure notify the mission scripts.
+- Scripted teleports update the position, orientation, and collision model immediately. Elevators and maglevs use
+  the original speed limits and complete their rail events at the end of the requested path.
+- Restore the scripts' separate notifications for visual contacts, proximity, near misses, damage, reticle selection,
+  and recycled reinforcements. Structures can block the visual sensor. Integer script timers count simulation updates.
+- Squad references use the deployed pilots and their actual slot order. Active and passive radar commands apply to the
+  player's squad.
+- In Instant Action, enemies return where they fell when every respawn point is occupied.
+
+### Combat, HUD, and dialog
+
+- Guided missiles and their radar locks use the authored weapon definitions. Unguided rockets retain their trajectory.
+  Mortars and grenade launchers use authored launch velocity and gravity on the ground. Guided mortars have a separate
+  terminal guidance phase.
+- Target cycling follows the last selected friendly or enemy list within the current radar radius. The cockpit shows
+  off-screen directions for the selected target and NAV, and gates range, closing speed, lead, and armour readouts by
+  fire-control rating.
+- Play local mission sound cues at their source, respect dialog pauses and queue capacity, and queue pilot dialog for
+  deployed squad members. Resolve shell cues through the disc's DOS-style filenames.
+
+### Saves and graphics
+
+- Replace pilot, instant-action, settings, and binding profile files atomically. Malformed numeric settings no longer
+  cause invalid conversions, and preference paths support Unicode on Windows.
+- Restore trilinear filtering for mission textures in Graphics Options.
+- Import numeric joystick buttons and hat directions from the retail controller profiles.
+
+### Verification
+
+- Replay all 84 mission scenarios from the original disc data and decode its 29 videos.
+- Verify scripted objectives and outcomes in assisted runs of the weapons and stealth tutorials, Assassination,
+  the APC mission, Paladin Lots, the space airlock, and the campaign finale. Exercise campaign save and resume across
+  mission transitions.
+
 ## 0.32.0 - 2026-12-02
 
 ### Single-player missions

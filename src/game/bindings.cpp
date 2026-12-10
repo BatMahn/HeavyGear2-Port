@@ -310,7 +310,7 @@ std::string Bindings::controlName(Binding::Kind kind, int code, int direction) {
 
 bool Bindings::parseControl(const std::string& name, Binding::Kind& kind, int& code, int* direction) {
     if (direction) *direction = 0;
-    if (name.rfind("Mouse Button ", 0) == 0) {
+    if (iequals(name.substr(0, 13), "Mouse Button ")) {
         if (name.size() != 14 || name.back() < '0' || name.back() > '4') return false;
         kind = Binding::MouseButton;
         code = name.back() - '0';
@@ -416,6 +416,7 @@ bool Bindings::importProfile(const std::string& text) {
     Bindings imported;
     imported.beginLoad();
     bool valid = false;
+    std::map<std::pair<std::string, int>, size_t> hatPositions;
     std::istringstream stream(text);
     std::string line;
     while (std::getline(stream, line)) {
@@ -447,8 +448,22 @@ bool Bindings::importProfile(const std::string& text) {
             if (slot.empty() || slot.find_first_not_of("0123456789") != std::string::npos) continue;
             device = "slot:" + slot;
             const std::string input = control.substr(space + 1);
-            if (input.size() >= 7 && iequals(input.substr(0, 7), "Button ")) {
-                control = "Joystick Button " + input.substr(7);
+            if (iequals(input.substr(0, 6), "Button")) {
+                const size_t number = input.find_first_not_of(' ', 6);
+                if (number == std::string::npos) continue;
+                control = "Joystick Button " + input.substr(number);
+            } else if (iequals(input.substr(0, 4), "POV ") || iequals(input, "Hat Switch")) {
+                int hat = 0;
+                if (!iequals(input, "Hat Switch")) {
+                    const auto parsed = std::from_chars(input.data() + 4, input.data() + input.size(), hat);
+                    if (parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size() || hat < 0 || hat > 255)
+                        continue;
+                }
+                // Retail profiles write four rows per hat in clockwise order. POV_UP etc. are
+                // placeholders for unused directions, so those rows also advance the position.
+                size_t& position = hatPositions[{device, hat}];
+                const auto& direction = kHatDirections[position++ % 4];
+                control = "Joystick Hat " + std::to_string(hat) + " " + direction.name;
             } else {
                 int axis = -1;
                 const char* const names[] = {"X", "Y", "Z", "Rx", "Ry", "Rz"};

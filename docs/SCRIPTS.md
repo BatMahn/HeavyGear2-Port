@@ -26,7 +26,11 @@ Code begins at blob offset 0 as 32-bit words (e.g. `0x94 line`, `0x20 type value
 220 engine functions in a table at 0x10160ad0, records of 28 bytes `{char* name; fnptr; u32 class; ...}`
 (registered by `FUN_100d9120`, constants such as `CAMERA_CONTROL`, `TACTIC`, `UNIT_INFO` from the table at 0x10268f00).
 Builtins take a pointer to the top of the script stack (arguments at negative offsets), e.g. `FUN_100d91b0`.
-Overloads share a name (e.g. 8 × `Teleport`). Full list: hg_sin hg_cos hg_tan hg_atan hg_rand Vector*,
+Overloads share a name. The eight `Teleport` forms accept units by name or reference and place them at XYZ or at
+another unit. The forms with three arguments after XYZ take yaw, pitch and roll in degrees (`FUN_100d4af0` /
+`FUN_100d4c10` → `FUN_1001d7c0`). The gear handlers (`FUN_10056690` / `FUN_10056810`) use the authored Y.
+The port updates the location and collision pose in the same script tick and clears the gear's old support contacts.
+Full list: hg_sin hg_cos hg_tan hg_atan hg_rand Vector*,
 SetWaterLevel SetWeather*, BeginFade, Enable/DisableState, World/Mission/Team/UnitSignal, GetTimeStep, Terminate,
 Kill, IsAlive, MissionOver, Teleport, GetUnitPosition/Distance, SetObjectiveStatus, Defcon, weapons, dialog,
 FollowPath/PausePath/AssignPath, AnimStart/Stop, FlyTo, ControlCamera, cinematic control, Auto* (pilot AI),
@@ -89,14 +93,17 @@ fountains, lights, teleport…).
 | `SetUserObjective` ov0 | -8 slot, -4 status | `FUN_10133ad0` |
 | ov1 | -0xc slot, -8 string, -4 status | `FUN_10133a40` (8 slots, text upper-cased) |
 | ov2 | -0xc slot, -8 message index, -4 status | text from `FUN_1008d660` (mission UserMessageFile) |
-| `SetUserCheckpoint` ov0 / ov3 | -0x1c id, -0x18..-0x10 position, -0xc, -8, -4 label (string / message index) | `FUN_100d77c0` / `FUN_100d7a50` → `FUN_10108320` (26 slots, default label `Check %d`) |
+| `SetUserCheckpoint` ov0 / ov3 | -0x1c id, -0x18..-0x10 position, -0xc radius, -8 arrival signal, -4 label (string / message index) | `FUN_100d7740` / `FUN_100d79e0` → `FUN_10108320` (26 slots, default label `Check %d`); `FUN_101076c0` polls for the player or a squadmate inside the radius every three seconds and raises the signal once. The signal goes to the script unit, to an explicitly named unit, or to the mission script when there is no unit. |
 | ov1 / ov4 | -0x20 id, -0x1c unit name, position, -4 label | |
 | ov2 / ov5 | -0x20 id, -0x1c unit reference, position, -4 label | |
 | `Select/Next/Prev/KillCheckpoint` | -4 id (Select, Kill) | `FUN_10108520` … |
 | `RegisterString` ov0 / ov1 | -4 string / message index | `FUN_101338c0`: centre text for 5 s |
-| `SetFocusNotifyRange` | -4 range | the script unit's brain +0xbc |
+| `TriggerSound` / `TriggerGlobalSound` | WAV at -4 | FUN_100d5180 attaches the sound to the script's unit. FUN_100d51e0 plays a global cue. |
+| `QueueDialog` ov0 / ov1 / ov2 | ov0 WAV at -8, gap at -4. ov1 WAV at -0xc, text at -8, gap at -4. ov2 WAV at -0xc, gap at -8, squad pilot reference at -4. | FUN_10133e80 applies the gap after the line plays. The queue holds up to 16 active or waiting lines. FUN_10133d70 only queues pilot lines for deployed squad members. |
+| `SetFocusNotifyRange` | -4 range | the script unit's brain +0xbc, defaults to 180 m |
 | `SetUnitFocus` ov0 / ov1 | -4 unit name / reference; returns 1 if alive | `FUN_100b8200`; event **23** fires on the watching script when the focus unit comes within range |
-| `GetUnitStatus` ov0 / ov1 | -4 unit reference / name; returns `UNIT_INFO` | `FUN_100d6850`: [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 SMS), [2] active radar (unit flag bit 20), [3]/[4] targeting, [5] state byte |
+| `GetUnitStatus` ov0 / ov1 | -4 unit reference / name; returns `UNIT_INFO` | `FUN_100d6850`: [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 SMS), [2] active radar (unit flag bit 20), [3] targeting the queried unit, [4] targeting another object (T05 polls this field for the player), [5] state byte |
+| `SetTimer` ov0 / ov1 | -8 seconds (float) or tick count (int), -4 signal | FUN_100bc360 subtracts the simulation step in seconds or decrements the tick counter once per update. |
 | `LockForwardStick` | -8 unit, -4 on | |
 | `ControlCamera` ov0 | — (end) | `FUN_10092ff0(0)` |
 | ov1…ov5 | -4 duration, -8 skip signal, -0xc end signal; path name at -0x10 (ov1), -0x1c (ov2, look point -0x18), -0x14 (ov3 unit name / ov4 unit ref at -0x10), -0x18 (ov5, look path -0x10) | `FUN_100bc7e0` broadcasts camera signals to the world; a missing path broadcasts the skip signal |
@@ -110,28 +117,28 @@ Message files (`Mission/<M>MSG.TXT`, named by the mission's 0x157 UserMessageFil
 
 | Slot | Meaning | Raised by |
 |---|---|---|
-| 2 | dropped below a damage threshold | `FUN_10058fd0` |
-| 3, 4 | part / system destroyed | `FUN_100618a0` |
+| 2, 3, 4 | light, medium, and heavy damage | `FUN_10058fd0` and the gear damage handler |
 | 5 | destroyed (one-shot flag) | brain +0xd0 bit 0 |
-| 10 | — | `FUN_100b7ff0` |
-| 11 | hit (one-shot) | brain +0x58 |
+| 10 | a living reinforcement returned to its generator pool | `FUN_1005d610` calls `FUN_100b7ff0` before removing it |
+| 11 | an opposing shot hit or passed through a nearby collision cell | brain +0x58, set for near misses by FUN_100b8220 |
 | 12 | being shot by the user (repeats while it lasts) | brain +0x5a |
-| 13 / 14 | path finished / path event | brain +0xd0 bits 1/2 |
+| 13 / 14 | path finished / path order ended unsuccessfully | brain +0xd0 bits 1/2 (FUN_10038070, with the five-second progress check in FUN_100bf300) |
 | 15 / 17 | enemy entered / left the enemy notify range (`SetEnemyNotifyRange`, ref 1 = that enemy) | +0x7c bit 0 |
-| 16 / 18 | enemy detected / lost | +0x7c bit 2 |
+| 16 / 18 | enemy detected / lost by the visual sensor | FUN_100ba1c0 copies the visual contact flag into +0x7c bit 2, separately from the notify radius. |
 | 19 / 21 | friend entered / left the friendly notify range (ref 2) | +0x68 bit 0 |
-| 20 / 22 | friend detected / lost | +0x68 bit 2 |
+| 20 / 22 | friend detected / lost by the visual sensor | +0x68 bit 2 |
 | 23 / 25 | focus unit entered / left the focus range (ref 3) | +0xc4 bit 0 |
-| 24 / 26 | focus detected / lost | +0xc4 bit 2 |
-| 27 | brain flag +0x1b | |
-| 28 | after a scripted custom signal (+0xcc) | |
+| 24 / 26 | focus became visible / stopped being visible | +0xc4 bit 2. FUN_100b9980 uses the largest XYZ separation for both ranges. Visibility also checks the observer's line of sight on the ground. |
+| 27 | the player selected this unit or object | targeting sets object flag bit 18 (`FUN_10114210`), then the brain reports its rising edge (+0x1b / +0x1c) |
+| 28 | any damage event | FUN_100b9fe0 emits it alongside the most recent damage severity from brain +0xcc. |
 | 29 / 30 | combat started / ended | +0x48 bit 0 |
 | 31 | every brain tick | |
 
 Script team numbers are mission teams minus 99 (99 neutral → 0, 100 the user's side → 1, 101 → 2…). Unit
-references: 0 and 6 the user, 4 the script's unit, 1 enemy in range, 2 friend in range, 3 focus, 5 attacker,
-7–0x11 / 0x12–0x17 the user's squad mates. Team alert (defcon) runs 0–5; `GetTeamDefcon` answers 6 for an
-unknown team.
+references use `FUN_100d3480`: 0 and 6 the user, 4 the script's unit, 1 the nearest enemy, 2 the nearest friend,
+3 focus, 5 attacker. String names match the first eight characters, ignoring case. References 7–0x11 look up the named campaign pilot (Bray through Wallis) in the user's squad;
+0x12–0x17 look up the squad's assigned slots in order A0, B0, A1, B1, A2, B2. Team alert (defcon) runs 0–5;
+`GetTeamDefcon` answers 6 for an unknown team.
 
 `FullBrake` cancels the unit's active orders and stops movement. The AI holds its own movement and fire until a new
 order or a hit releases it. In Defection, this keeps Calesto from firing on Aller before the player reaches them.
@@ -147,8 +154,3 @@ kneel-walk 5, crawl 6, jump 7 → airborne 9 → landing 8. State type 0 plays o
 Binary operators (0x12–0x23) compute *first operand* op *second operand*: the memory operand comes first unless flag
 0x20 puts the immediate first (`x - 1`, `count < 3`, `UserAlive() > 0`). Before 0.10 the port evaluated `-`, `/` and the
 comparisons with the operands swapped.
-
-## Open questions
-- Unit references: ints 1–0x17 are relative references (self, user, leader, squad mates…, `FUN_100d3480`);
-  strings are unit names (first 8 chars). Mapping to port unit ids is still approximate.
-- `SetTimer` overload 1 takes an int count (treated as frames).

@@ -1,6 +1,7 @@
 #include "renderer.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 #include "../../shaders/gen/world_frag.h"
@@ -177,7 +178,11 @@ bool Renderer::init(SDL_Window* window, bool offscreen, int w, int h, std::strin
     si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
     si.max_lod = 16;
     sampler_ = SDL_CreateGPUSampler(dev_, &si);
+    si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    nearestMipSampler_ = SDL_CreateGPUSampler(dev_, &si);
     si.address_mode_u = si.address_mode_v = si.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    nearestMipClampSampler_ = SDL_CreateGPUSampler(dev_, &si);
+    si.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
     clampSampler_ = SDL_CreateGPUSampler(dev_, &si);
     Image wimg;
     wimg.w = wimg.h = 4;
@@ -219,6 +224,8 @@ void Renderer::shutdown() {
     if (offscreen_) SDL_ReleaseGPUTexture(dev_, offscreen_);
     if (sampler_) SDL_ReleaseGPUSampler(dev_, sampler_);
     if (clampSampler_) SDL_ReleaseGPUSampler(dev_, clampSampler_);
+    if (nearestMipSampler_) SDL_ReleaseGPUSampler(dev_, nearestMipSampler_);
+    if (nearestMipClampSampler_) SDL_ReleaseGPUSampler(dev_, nearestMipClampSampler_);
     releasePipelines();
     if (overlayVB_) SDL_ReleaseGPUBuffer(dev_, overlayVB_);
     if (overlayTB_) SDL_ReleaseGPUTransferBuffer(dev_, overlayTB_);
@@ -462,6 +469,8 @@ void Renderer::draw(const GpuMesh* mesh, const Mat4& model, bool lit, float alph
     u.eye[0] = fp_.eye.x, u.eye[1] = fp_.eye.y, u.eye[2] = fp_.eye.z;
     SDL_PushGPUVertexUniformData(cmd_, 0, &u, sizeof(u));
     SDL_GPUBufferBinding vb{mesh->vb, 0};
+    SDL_GPUSampler* repeat = !trilinear_ && nearestMipSampler_ ? nearestMipSampler_ : sampler_;
+    SDL_GPUSampler* clamp = !trilinear_ && nearestMipClampSampler_ ? nearestMipClampSampler_ : clampSampler_;
     for (int pass = 0; pass < 2; pass++) {
         SDL_BindGPUGraphicsPipeline(pass_, background ? background_ : pass ? blended_ : opaque_);
         SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
@@ -474,7 +483,7 @@ void Renderer::draw(const GpuMesh* mesh, const Mat4& model, bool lit, float alph
             SDL_PushGPUFragmentUniformData(cmd_, 0, &fu, sizeof(fu));
             int t = textureOverride >= 0 ? textureOverride : (b.texture >= 0 && b.texture < int(textures_.size())) ? b.texture : white_;
             if (t >= int(textures_.size())) t = white_;
-            SDL_GPUTextureSamplerBinding tsb{textures_[size_t(t)], b.clampUV && clampSampler_ ? clampSampler_ : sampler_};
+            SDL_GPUTextureSamplerBinding tsb{textures_[size_t(t)], b.clampUV && clamp ? clamp : repeat};
             SDL_BindGPUFragmentSamplers(pass_, 0, &tsb, 1);
             SDL_DrawGPUPrimitives(pass_, b.count, 1, b.first, 0);
         }

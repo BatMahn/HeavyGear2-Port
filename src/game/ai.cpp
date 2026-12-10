@@ -121,17 +121,51 @@ void AiSystem::sleep(int o, bool on) {
     if (Unit* u = find(o)) u->asleep = on;
 }
 void AiSystem::gotoPoint(int o, const Vec3& p) {
-    if (Unit* u = find(o)) u->path = {p}, u->pathIdx = 0, u->asleep = false, u->pathPause = 0.f, u->braked = false;
+    if (Unit* u = find(o)) {
+        // FUN_100d5380 replaces queued movement before inserting the point order.
+        u->orders.clear();
+        u->detour.clear();
+        u->drive = 0;
+        u->wantRoute = false;
+        u->path = {p};
+        u->pathIdx = 0;
+        u->pathBest = 1e30f;
+        u->pathPause = 0.f;
+        u->pathApproach = false;
+        u->hop = false;
+        u->asleep = false;
+        u->braked = false;
+    }
 }
 bool AiSystem::followPath(int o, const std::string& name) {
     const MissionPath* p = scene_->mission().path(name);
     Unit* u = find(o);
-    if (!p || !u) return false;
+    if (!p || !u || p->points.empty()) return false;
     u->path.clear();
+    u->orders.clear();
+    u->detour.clear();
+    u->drive = 0;
+    u->wantRoute = false;
     u->braked = false;
-    for (auto& q : p->points) u->path.push_back(Vec3(q[0], q[1], q[2]));
+    for (const auto& q : p->points) u->path.emplace_back(q[0], q[1], q[2]);
     u->route = u->path, u->routeIdx = -1, u->hop = false;
+
+    // FUN_100bf860 chooses an entry node from the path's start, advancing only while each node is closer.
+    const Vec3 start = u->body.position();
+    auto entryDistance = [&](const std::array<float, 3>& q) {
+        return std::max(std::fabs(q[0] - start.x), std::fabs(q[2] - start.z));
+    };
+    float best = std::max(std::fabs(p->anchor[0] - start.x), std::fabs(p->anchor[2] - start.z));
     u->pathIdx = 0;
+    for (const auto& node : p->waypoints) {
+        const float distance = entryDistance(node);
+        if (distance >= best) break;
+        best = distance;
+        const auto sample = std::find(p->points.begin() + u->pathIdx, p->points.end(), node);
+        if (sample != p->points.end()) u->pathIdx = size_t(sample - p->points.begin());
+    }
+    u->pathApproach = true;
+    u->pathBest = 1e30f;
     u->asleep = false;
     u->pathPause = 0.f;
     return true;
@@ -172,13 +206,25 @@ void AiSystem::attack(int o, int t) {
     }
 }
 void AiSystem::notifyRange(int o, float r) {
-    if (Unit* u = find(o)) u->enemyRange = std::max(0.f, r);
+    if (player_ && player_->active() && o == player_->object()) playerEnemyRange_ = std::max(0.f, r);
+    else if (Unit* u = find(o)) u->enemyRange = std::max(0.f, r);
+}
+
+float AiSystem::visibilityRange(int object) const {
+    if (player_ && player_->active() && object == player_->object()) return playerVisibility_;
+    const Unit* unit = find(object);
+    return unit ? unit->visRange : 250.f;
 }
 
 void AiSystem::command(int o, const std::string& c, float a, float b, float cc, const std::string& s, float d) {
     (void)b, (void)cc;
     if (c == "canTarget") {  // CanTarget (builtin 174): brain +0x1a, whether other units may target this one
         untargetable_[o] = a == 0;
+        return;
+    }
+    if (player_ && player_->active() && o == player_->object()) {
+        if (c == "visibility") playerVisibility_ = std::max(0.f, a);
+        else if (c == "friendRange") playerFriendRange_ = std::max(0.f, a);
         return;
     }
     Unit* u = find(o);
@@ -201,7 +247,11 @@ void AiSystem::command(int o, const std::string& c, float a, float b, float cc, 
     else if (c == "lookAt") u->lookAt = int(a);
     else if (c == "autoSleep") u->autoSleep = a != 0, u->dozing = u->dozing && a != 0;
     else if (c == "autopilot") {  // back to the brain's own behaviour; FUN_100d7280 also resets auto aim and cinematic control
-        u->asleep = false, u->forced = -1, u->drive = 0, u->braked = false, u->orders.clear();
+        u->asleep = false, u->forced = -1, u->drive = 0, u->braked = false;
+        u->orders.clear();
+        u->path.clear();
+        u->detour.clear();
+        u->wantRoute = false;
         u->autoAim = true, u->cinematic = false, u->autoScan = true;
     } else if (c == "fullStop") u->body.halt();       // FUN_100d44f0: +0x158(0,0), orders kept
     else if (c == "cinematicControl") u->cinematic = a != 0;  // FUN_100d66d0
@@ -263,6 +313,7 @@ void AiSystem::nearMiss(int o, int shooter) {
     if (!u && !user) return;
     const int team = u ? u->team : teamOf(o);
     if (teamOf(shooter) == team) return;
+    event(o, EV_HIT);  // FUN_100b8220 sets the one-shot script flag for a near miss.
     if (u) u->nearShooter = shooter, u->nearAgo = 0;
     if (getenv("HG2_NEARDBG")) SDL_Log("near miss: unit %d (team %d) by %d", o, team, shooter);
     for (auto& m : units_) {
@@ -280,11 +331,30 @@ bool AiSystem::teleport(int o, const Vec3& p, bool snapToTerrain) {
     u->body.teleport(snapToTerrain && scene_->hasTerrain() ? Vec3(p.x, scene_->groundHeight(p.x, p.z), p.z) : p);
     return true;
 }
+bool AiSystem::scriptTeleport(int o, const Vec3& p) {
+    Unit* u = find(o);
+    if (!u) return false;
+    // The Teleport builtins clear the active orders through FUN_100534b0 before placing the unit.
+    u->orders.clear();
+    u->path.clear();
+    u->detour.clear();
+    u->drive = 0;
+    u->wantRoute = false;
+    u->body.scriptTeleport(p);
+    return true;
+}
 bool AiSystem::face(int o, const Vec3& p) {
     Unit* u = find(o);
     if (!u) return false;
     Vec3 d = p - u->body.position();
     if (d.x * d.x + d.z * d.z > 0.01f) u->body.setYaw(std::atan2(-d.x, -d.z));
+    return true;
+}
+
+bool AiSystem::orient(int object, float yaw, float pitch, float roll) {
+    Unit* u = find(object);
+    if (!u) return false;
+    u->body.scriptOrientation(yaw, pitch, roll);
     return true;
 }
 
@@ -542,10 +612,16 @@ int AiSystem::squadSize(int leader, int group, int member) const {
 }
 
 int AiSystem::relation(int o, int ref) const {
+    if (!player_) return -1;
     if (ref >= 7 && ref <= 0x17) {  // the user's squad mates: gears on the user's side, by mission order
         int want = ref <= 0x11 ? ref - 7 : ref - 0x12, n = 0, side = teamOf(player_->object());
         for (auto& u : units_)
             if (u.team == side && u.type == 0x48 && n++ == want) return u.object;
+        return -1;
+    }
+    if (player_->active() && o == player_->object()) {
+        if (ref == 1) return playerEnemy_;
+        if (ref == 2) return playerFriend_;
         return -1;
     }
     const Unit* u = find(o);
@@ -1034,6 +1110,47 @@ bool AiSystem::think(Unit& u, float dt) {
     return false;  // non-combat tactics run in the non-combat section of update()
 }
 
+void AiSystem::updatePlayerContacts(float radarReach) {
+    if (!player_ || !player_->active() || !combat_->alive(player_->object())) return;
+    const int playerObject = player_->object();
+    const int team = teamOf(playerObject);
+    const auto& objects = scene_->mission().objects;
+    const float reach = std::min(radarReach, playerVisibility_);
+    float nearestEnemy = 1e30f, nearestFriend = 1e30f;
+    bool enemySeen = false, friendSeen = false;
+    playerEnemy_ = playerFriend_ = -1;
+    // FUN_100ba1c0 includes the user's brain. The contact gate uses squared sensor distance, then range
+    // notifications compare the nearest contacts by the horizontal maximum-axis distance (FUN_100b5c00).
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const int object = int(i);
+        const MissionObject& candidate = objects[i];
+        if (object == playerObject || candidate.team < 100 || !isUnitObjectType(candidate.type) ||
+            !combat_->alive(object) || scene_->objectHidden(object)) continue;
+        Vec3 position;
+        if (!positionOf(object, position)) continue;
+        const Vec3 delta = position - player_->position();
+        if (dot(delta, delta) > reach * reach) continue;
+        const float distance = std::max(std::abs(delta.x), std::abs(delta.z));
+        if (candidate.team == team) {
+            friendSeen |= combat_->visualContact(playerObject, object);
+            if (distance < nearestFriend) nearestFriend = distance, playerFriend_ = object;
+        } else if (targetable(object) && combat_->exposed(object)) {
+            enemySeen |= combat_->visualContact(playerObject, object);
+            if (distance < nearestEnemy) nearestEnemy = distance, playerEnemy_ = object;
+        }
+    }
+    const bool enemyIn = nearestEnemy < playerEnemyRange_;
+    const bool friendIn = nearestFriend < playerFriendRange_;
+    if (enemyIn != playerEnemyIn_) event(playerObject, enemyIn ? EV_ENEMY_IN : EV_ENEMY_OUT);
+    if (friendIn != playerFriendIn_) event(playerObject, friendIn ? EV_FRIEND_IN : EV_FRIEND_OUT);
+    if (enemySeen != playerEnemySeen_) event(playerObject, enemySeen ? EV_ENEMY_SEEN : EV_ENEMY_LOST);
+    if (friendSeen != playerFriendSeen_) event(playerObject, friendSeen ? EV_FRIEND_SEEN : EV_FRIEND_LOST);
+    playerEnemyIn_ = enemyIn;
+    playerFriendIn_ = friendIn;
+    playerEnemySeen_ = enemySeen;
+    playerFriendSeen_ = friendSeen;
+}
+
 void AiSystem::update(float dt) {
     formation(dt);
     if (const char* ft = getenv("HG2_FORCETAC"); ft && !forcedTac_) {  // test hook: "unit:tactic:path"
@@ -1112,14 +1229,17 @@ void AiSystem::update(float dt) {
         {
             float bestE = 1e30f, bestF = 1e30f;
             int nearE = -1, nearF = -1;
+            bool enemySeen = false, friendSeen = false;
             auto look = [&](int obj, int team, const Vec3& p) {
                 if (obj == u.object || !combat_->alive(obj) || dozing(obj)) return;
                 float d = length(p - me);
                 if (d > u.visRange) return;
                 if (team == u.team) {
+                    friendSeen |= combat_->visualContact(u.object, obj);
                     if (d < bestF) bestF = d, nearF = obj;
-                } else if (team >= 100 && targetable(obj) && exposedTo(obj, d) && d < bestE) {
-                    bestE = d, nearE = obj;
+                } else if (team >= 100 && targetable(obj) && exposedTo(obj, d)) {
+                    enemySeen |= combat_->visualContact(u.object, obj);
+                    if (d < bestE) bestE = d, nearE = obj;
                 }
             };
             if (playerAlive) look(player_->object(), playerTeam, player_->position());
@@ -1129,7 +1249,11 @@ void AiSystem::update(float dt) {
             bool ein = bestE <= u.enemyRange, fin = bestF <= u.friendRange;
             if (ein != u.enemyIn) event(u.object, ein ? EV_ENEMY_IN : EV_ENEMY_OUT);
             if (fin != u.friendIn) event(u.object, fin ? EV_FRIEND_IN : EV_FRIEND_OUT);
+            // FUN_100ba1c0 tracks visual detections separately from the notify distances.
+            if (enemySeen != u.enemySeen) event(u.object, enemySeen ? EV_ENEMY_SEEN : EV_ENEMY_LOST);
+            if (friendSeen != u.friendSeen) event(u.object, friendSeen ? EV_FRIEND_SEEN : EV_FRIEND_LOST);
             u.enemyIn = ein, u.friendIn = fin;
+            u.enemySeen = enemySeen, u.friendSeen = friendSeen;
         }
         // +0x3c: time an enemy has been in view, up to the record's +0x10; it drains at twice the rate
         if (u.nearEnemy >= 0) u.seen = std::min(u.seen + dt, R.seenTime);
@@ -1269,8 +1393,9 @@ void AiSystem::update(float dt) {
         float modeT = modeThrottle(u), pathT = u.speedSet >= 0 ? u.speedSet : modeT;
         u.trigger = false;
         Vec3 leaderPos;
-        bool pathFirst = !u.path.empty() && u.pathIdx < u.path.size() && u.forced < 0 &&
-                         (combat_->range(u.object) <= 0 || (u.team == playerTeam && u.type != 0x48));
+        // A script's FollowPath order is already at the front of the movement queue. A combat tactic can
+        // choose a target while the unit follows it, and AutoPilot clears the order when a script yields control.
+        const bool pathFirst = !u.hop && u.pathIdx < u.path.size() && u.forced < 0;
         bool tacticDrives = !u.braked && !pathFirst && u.mode != 0 && !u.tactic.empty() && !(u.mode == 2 && u.leader >= 0);
         // PathFollow1 (FUN_100ae440): from the nearest node of the unit's path, MOVE_DIRECT to a neighbour chosen at
         // random (50/50 back or on), clamped at the ends, so the unit wanders up and down its path for good.
@@ -1292,7 +1417,7 @@ void AiSystem::update(float dt) {
             }
             Vec3 p = u.route[u.routeIdx];
             if (has(u.nonCombatTactic, "pathfollow2")) p = p + Vec3(rand01() * 2 - 1, 0, rand01() * 2 - 1) * 8.f;
-            u.path = {p}, u.pathIdx = 0, u.hop = true;
+            u.path = {p}, u.pathIdx = 0, u.pathApproach = false, u.hop = true;
             if (tacDbg) SDL_Log("ai %d pathfollow node %d/%d at %.0f,%.0f", u.object, u.routeIdx, n, p.x, p.z);
         }
         if (tacticDrives) {
@@ -1400,8 +1525,9 @@ void AiSystem::update(float dt) {
             } else if (u.mobile && !u.path.empty() && u.pathIdx < u.path.size()) {  // follow waypoints
                 u.pathPause = std::max(0.f, u.pathPause - dt);
                 if (u.pathPause == 0.f) {
+                    const size_t previous = u.pathIdx;
                     // advance past waypoints that are reached, passed, or farther than the one after them
-                    while (u.pathIdx + 1 < u.path.size()) {
+                    while (!u.pathApproach && u.pathIdx + 1 < u.path.size()) {
                         Vec3 a0 = flat(u.path[u.pathIdx]), a1 = flat(u.path[u.pathIdx + 1]), p = flat(me);
                         bool passed = dot(a1 - a0, p - a0) > 0.f && dot(a1 - a0, a1 - a0) > 1e-3f;
                         if (passed || length(p - a1) < length(p - a0)) u.pathIdx++;
@@ -1410,13 +1536,38 @@ void AiSystem::update(float dt) {
                     float err, dist = steerTo(u.path[u.pathIdx], err);
                     float reach = std::max(8.f, std::fabs(u.body.speed()) * 0.8f);
                     if (dist < reach) {
+                        u.pathApproach = false;
+                        u.pathBest = 1e30f;
                         if (++u.pathIdx >= u.path.size()) {
                             u.path.clear(), u.pathIdx = 0;
                             if (!u.hop) event(u.object, EV_PATH_END);
                             u.hop = false;
                         }
-                    } else if (std::fabs(err) < 1.2f) {
-                        setThrottle(u, in, pathT);
+                    } else {
+                        if (std::fabs(err) < 1.2f) setThrottle(u, in, pathT);
+                        if (!u.hop) {
+                            const Vec3 delta = u.path[u.pathIdx] - me;
+                            const float remaining = std::max(std::fabs(delta.x), std::fabs(delta.z));
+                            if (u.pathIdx != previous || remaining < u.pathBest - 0.05f) {
+                                u.pathDetourTried = false;
+                                u.pathBest = remaining;
+                                u.pathProgressTime = 0.f;
+                            } else {
+                                u.pathProgressTime += dt;
+                                // FUN_100bf300 ends an order with no progress for five seconds. A failed explicit
+                                // path raises event 14 (FUN_10038070). Try the built-in route planner before giving up.
+                                if (u.pathProgressTime >= 5.f) {
+                                    u.path.clear();
+                                    u.detour.clear();
+                                    u.wantRoute = false;
+                                    in = PlayerInput{};
+                                    event(u.object, EV_PATH_FAILED);
+                                } else if (u.pathProgressTime >= 2.5f && !u.pathDetourTried) {
+                                    u.pathDetourTried = true;
+                                    u.wantRoute = true;
+                                }
+                            }
+                        }
                     }
                 }
             } else if (u.mobile && u.leader >= 0 && u.order == OrderScout) {
@@ -1838,8 +1989,11 @@ bool AiSystem::planRoute(const Vec3& from, const Vec3& to, int self, std::vector
         if (nodes[size_t(cur)].closed) continue;
         nodes[size_t(cur)].closed = true;
         Node n = nodes[size_t(cur)];
-        float hc = hcost(n.p);
-        if (hc <= 9.f) { best = cur, reached = true; break; }  // within the goal radius (FUN_100c0370: 3 m)
+        // FUN_100c3190 tests horizontal distance on the farther axis (FUN_100b5c00).
+        // Node height still contributes to the search cost, but doesn't stop a hover tank arriving above submerged terrain.
+        const Vec3 toGoal = goalP - n.p;
+        if (std::max(std::abs(toGoal.x), std::abs(toGoal.z)) <= 3.f) { best = cur, reached = true; break; }
+        const float hc = hcost(n.p);
         if (hc < bestH) bestH = hc, best = cur;
         ++expanded;
         std::vector<std::pair<Vec3, float>> next;

@@ -25,6 +25,9 @@ struct WeaponDef {
     std::vector<std::string> geometry;  // weapon model LODs
     std::string bulletGeometry;
     bool beam() const { return velocity >= 900; }  // lasers / particle accelerators
+    bool guidedMissile() const { return trailEffect >= 70 && trailEffect <= 72; }
+    bool guidedMortar() const { return classId == 0xe2 && (name == "LGM" || name == "HGM"); }
+    bool indirectLauncher() const { return classId == 0xe2 || classId == 0xda || classId == 0xdb; }
 };
 
 bool loadWeapons(const Bytes& data, std::vector<WeaponDef>& out);

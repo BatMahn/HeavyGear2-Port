@@ -23,11 +23,14 @@ class Particles;
 enum UnitEvent {
     EV_DAMAGED = 2,          // light hit (3 medium, 4 heavy) — FUN_10058fd0
     EV_DESTROYED = 5,
-    EV_HIT = 11,             // took a hit
+    EV_RECYCLED = 10,        // a generator returns a living unit to its pool
+    EV_HIT = 11,             // opposing shot passed nearby or hit
     EV_HIT_BY_USER = 12,     // while the user is shooting it
-    EV_PATH_END = 13,
-    EV_ENEMY_IN = 15, EV_ENEMY_OUT = 17,
-    EV_FRIEND_IN = 19, EV_FRIEND_OUT = 21,
+    EV_PATH_END = 13, EV_PATH_FAILED = 14,
+    EV_ENEMY_IN = 15, EV_ENEMY_SEEN = 16, EV_ENEMY_OUT = 17, EV_ENEMY_LOST = 18,
+    EV_FRIEND_IN = 19, EV_FRIEND_SEEN = 20, EV_FRIEND_OUT = 21, EV_FRIEND_LOST = 22,
+    EV_TARGETED_BY_USER = 27,
+    EV_DAMAGE = 28,         // light, medium or heavy damage was recorded this tick
     EV_COMBAT_START = 29, EV_COMBAT_END = 30,
 };
 
@@ -35,6 +38,7 @@ class AiSystem {
 public:
     void init(const FileSystem& fs, Scene& scene, Combat& combat, const Player& player);
     void update(float dt);
+    void updatePlayerContacts(float radarReach);
     int count() const { return int(units_.size()); }
     void setAudio(Audio* a) {
         audioHook_ = a;
@@ -85,6 +89,7 @@ public:
     static Vec3 formationPoint(int group, int slot, const Vec3& at, const Vec3& axis0, const Vec3& axis2,
                                int preset = 4, float separation = 64.f);
     static void yawAxes(float yaw, Vec3& axis0, Vec3& axis2);  // rows 0 and 2 of a gear's matrix for a heading
+    float visibilityRange(int object) const;
     int mode(int object) const { const Unit* u = find(object); return u ? u->mode : 0; }  // brain +0x44
     // back into the fight from scratch (a pooled fountain unit, an instant-action respawn): the unit is rebuilt
     // from its mission object, which the caller has moved to the new spot
@@ -105,7 +110,9 @@ public:
     void setAutoSleep(int object, bool on) { if (Unit* u = find(object)) u->autoSleep = on, u->dozing = u->dozing && on; }
     bool dozing(int object) const { const Unit* u = find(object); return u && u->dozing; }
     bool teleport(int object, const Vec3& p, bool snapToTerrain = true);
+    bool scriptTeleport(int object, const Vec3& p);
     bool face(int object, const Vec3& p);
+    bool orient(int object, float yaw, float pitch, float roll);
     int relation(int object, int ref) const;
     // Team alert levels (scripts number teams from 0: mission team - 99)
     void setDefcon(int team, int level, int mode);
@@ -138,6 +145,9 @@ private:
         int forced = -1;            // Attack() / squad Attack target, kept (brain +0xa4) until it dies
         std::vector<Vec3> path;     // FollowPath / goto waypoints
         size_t pathIdx = 0;
+        bool pathApproach = false;
+        float pathBest = 1e30f, pathProgressTime = 0.f;
+        bool pathDetourTried = false;
         std::vector<Vec3> route;    // the last path given: PathFollow1/2 keep walking it
         int routeIdx = -1;
         bool hop = false, assigned = false;
@@ -183,6 +193,7 @@ private:
         Engagement engagement = Engagement::FireAtWill;
         SquadTactic squadTactic = SquadTactic::Auto;
         bool enemyIn = false, friendIn = false, inCombat = false;
+        bool enemySeen = false, friendSeen = false;
         float clock = 0;
         Vec3 lastTargetPos;
         int lastTarget = -1;
@@ -276,6 +287,10 @@ private:
     Scene* scene_ = nullptr;
     Combat* combat_ = nullptr;
     const Player* player_ = nullptr;
+    float playerVisibility_ = 250.f, playerEnemyRange_ = 180.f, playerFriendRange_ = 64.f;
+    int playerEnemy_ = -1, playerFriend_ = -1;
+    bool playerEnemyIn_ = false, playerFriendIn_ = false;
+    bool playerEnemySeen_ = false, playerFriendSeen_ = false;
     std::vector<Unit> units_;
     std::mt19937 rng_{77};
     // grid A* round steep ground, solid objects and lava; false when no route within the search budget

@@ -411,6 +411,9 @@ disabled (+0x2b4), destroyed.
   while their own sensors are active, object flag bit 20)
   give the nearest enemy (+0x70 / +0x78). The notify events fire when those distances cross the notify ranges. +0x3c
   counts the time an enemy has been in view, capped at the record's +0x10, and drains at 2 / s.
+  The player's gear runs the same notification check. S01 sets its enemy range to 240 m and uses events 15 and 17
+  to maintain `user_in_range`. The player check uses radar reach and the brain's visibility range for the candidate
+  list, then `FUN_100b5c00` for horizontal maximum-axis distance to each candidate.
 - Target (`FUN_100b9300`): a target locked by `Attack` (+0xa4, `FUN_10050440`) is kept; otherwise the target is held
   for the team's +0x23c (5 s) and then chosen again: the attacker (+0x1e0) if it hit within the record's +0x1c, else
   by the team's targeting mode (+0x22, default 2: `FUN_100bcaf0`, the contact with the highest
@@ -577,7 +580,8 @@ order is dropped so the tactic picks again).
 The search (`FUN_100c3190`, decoded 0.22): A* over a 4 m grid (`DAT_102689d0`) with 8 neighbours. A step costs its
 squared length (16, diagonals 32) plus the squared height change; under water it also costs (depth + 1) × the step
 (`FUN_100c26a0`). The heuristic is the squared distance to the goal, so f = g + d². Nodes are expanded best-f first,
-128 a frame (+0x7c), 2048 in all (+0x78); a node inside the goal radius ends the search, otherwise the best node
+128 a frame (+0x7c), 2048 in all (+0x78); a node within the goal tolerance on both horizontal axes
+(`FUN_100c3190` → `FUN_100b5c00`) ends the search. Otherwise the best node
 found becomes the end of a partial path (result 3). Nodes are the parent's position plus one of the 8 steps (the
 lattice is the start's, not a world grid) and are kept by position (`FUN_100c4090`). Walkability, decoded 0.28: there
 is no occupancy grid. `FUN_100c2520` (straight-line tests) and `FUN_100c2350` (search nodes) ask, in order:
@@ -805,7 +809,8 @@ Detection, ECM / ECCM and fire control are decoded below ("Sensors, ECM and dete
 - Active / passive: object flag bit 20 (`FUN_10119c00`, the "Active Radar Config" key; set for every gear at start,
   `FUN_100670f0`). AI teams cycle it (`FUN_100ba740`, team vtable, when the team's +0x235 is set — cleared for teams 0
   and 1, `FUN_100bb800`): active for the alert record's +0x04 seconds (1 / 1 / 1.5 / 2 / 3 / always), then passive for
-  +0x08 (3 / 2 / 2 / 1 / 0.5 / 0), timed by brain +0x38. The team constructor (`FUN_100b8330`) sets +0x235 = 1; its
+  +0x08 (3 / 2 / 2 / 1 / 0.5 / 0), timed by brain +0x38. The retail readme's manual corrections specify that
+  the user's squad shares the user's active or passive setting. The team constructor (`FUN_100b8330`) sets +0x235 = 1; its
   setter `FUN_100b88f0` has one caller, the user-squad setup `FUN_100d1930` (from `FUN_100d2cd0` for a leader with
   +0x1f0), which also puts the user's team at alert level 0 (`FUN_100b89e0(0)`) and clears +0x235 for it. No script
   builtin reaches it.
@@ -1097,12 +1102,25 @@ checks the stored planes against the polygons' winding (559 models: 10 planes di
 - Weapon class by hardpoint keyword (`FUN_10049f40` factory): 0xb3/0xb5/0xb6/0xc0 base `FUN_100ecbf0` (bullets),
   0xb4/0xba/0xbb/0xbc/0xbd launchers (`FUN_100e8570` / `FUN_100e8a30`, projectile from vtable +0x130 carrying the
   ammo class), 0xb7/0xb8/0xb9/0xbe lasers (`FUN_100e2b10` family, a beam object), 0xbf rail gun (`FUN_100eada0`).
+- Mortar (weapon definition class 0xe2) and grenade launcher (0xda / 0xdb) shells use the definition's projectile
+  velocity and the ballistic update (`FUN_100e7910`, vtable 0x10140a08 +0x78). It applies 20 m/s² of downward
+  acceleration on the ground and skips that acceleration in space. The port uses the mortar's authored elevation
+  as the starting pitch offset (`0x152`, loaded by `FUN_100ee821` into weapon +0x2b8). An LGM or HGM fired at a
+  selected target uses the guided variant (`FUN_100e9020`). Its ground update starts terminal guidance below
+  4 m/s upward velocity, continues for up to three seconds, and drops guidance if the shooter is jammed
+  (`FUN_100e7fd0`). The port approximates the original's steering correction.
+- Single-player fire control displays selected-target range from rating −1, closing speed from 0, a direct-fire
+  lead cue from 2, and target armor from 3, following the on-disc manual. The ground lead estimate uses target
+  motion over 1.25 times the round's flight time, as in `FUN_100b6960`.
 
 ## FollowPath (`FUN_100d5340` .. `FUN_100d5730`)
 - ov0 (x, y, z): the script's own unit to a point; ov1 (unit ref -0x14, point) / ov2 (unit name -0x14, point); ov3
   (path -8): the own unit along a path; ov4 (unit ref -0xc, path -8) / ov5 (unit name -0xc, path -8). Points go to
-  `FUN_100d5380` (brain order 2, flags | 0x241), paths to `FUN_100d5590` (order 5, flags | 0x240) on the unit's brain
-  (+0xd8c). The user's gear has a brain too: S1J's s1j_user script sends it along "user1" while cinematic mode runs
+  `FUN_100d5380` (brain order 2, flags | 0x241). The wrappers ignore the extra float in each overload. Named paths go to `FUN_100d5590` (order 5, flags | 0x240) on the unit's brain
+  (+0xd8c). A new named route replaces queued movement. Ground units first approach the entry node selected by
+  FUN_100bf860, which starts at the anchor and advances only while successive authored nodes get closer by the
+  horizontal maximum-axis distance. The explicit path remains ahead of the AI tactic's movement
+  (FUN_10054200 and FUN_10053590). AutoPilot clears it through FUN_100534b0. The user's gear has a brain too: S1J's s1j_user script sends it along "user1" while cinematic mode runs
   under the camera1 fly-by; the port walks the player's gear along the path while the user has no control (cinematic
   mode or SetUserControl(0)). The port applies the scripted throttle and timed pauses during the move, signals event 13
   at the end, and releases the gear when control returns. The normal view switch and camera skip remain available
@@ -1117,7 +1135,10 @@ checks the stored planes against the polygons' winding (559 models: 10 planes di
   kept when any axis differs by more than 0.05 m from the preceding node. Forward(n)
   / Backward(n) (+0x224 `FUN_10073b10` / +0x228 `FUN_10073b70`) set the direction (+0xdb8 = ±1), the point count
   (+0xdbc) and the next point; the update (`FUN_10073d10`) moves speed × dt toward it, stepping on until the count runs
-  out or the path ends. The update uses `SetSpeed` in km/h and changes only the position of the model. It sets
+  out or the path ends. The step is time × top speed × brain throttle (0.8 by default, from `FUN_100b77a0`).
+  `SetSpeed` converts km/h to a fraction of the top speed, limited to 1. The base PathObj uses Movement 8
+  (`FUN_100488a0`, about 13.34 m/s), while the Elevator constructor sets a 2 m/s cap. The remaining distance
+  uses the largest axis to decide when to advance to the next node. It sets
   brain +0xd0 bit 1 for event 13 on completion. In S35, the two door scripts set speed before `AssignPath` and
   remove their doors on event 13. Elevators (class 0x60,
   `FUN_10073ef0`, vtable 0x10145508; S21 / S22) derive from it with the same +0x224..+0x22c slots; their update
@@ -1348,8 +1369,8 @@ unit or structure inside the radius the same damage word, delayed by distance / 
 - **Cull** (`FUN_1005d610`): each unit in the field (+0x58): destroyed → the system's lost count +0x24, its
   generator's lost +0x20 and alive −1, the generator switches off once lost ≥ total (+0x28 ≠ 0); still fighting, its
   generator on (or none), brain not in combat mode (`FUN_100b7c60`: +0x44 == 1) and farther than the generator's
-  +0x108 (default 580) from the user's squad → taken out of the world (vtable +8) and its generator's alive −1. Both
-  go back in the pool (state 1) and the system's alive count drops.
+  +0x108 (default 580) from the user's squad → script event 10 through `FUN_100b7ff0`, followed by removal from the
+  world (vtable +8) and its generator's alive −1. Both go back in the pool (state 1) and the system's alive count drops.
 - **Score** (`FUN_1005dac0`): only while (pool = 0 or alive < pool) and (cap = 0 or lost + alive < cap); otherwise the
   last round's queue stays and the spawn step runs through it again. A generator qualifies when on, under its max
   alive (+0x2c, 0 = no limit), wave size ≤ free room (pool − alive), its timer < 0, and (`FUN_1005c7d0`) its position
@@ -1488,13 +1509,21 @@ unit or structure inside the radius the same damage word, delayed by distance / 
   in single-player. The external camera turns with Camera Left / Right / Up / Down (`FUN_1007c840`).
 - Targeting (`FUN_10114210`): the target +0x1d0 changes only on the keys: Target At Reticle (the object the reticle's
   ray found, +0x1ec → +0x1bc), Target Cycle / Previous Target (index +0x1d8 through the current contact list +0x1cc),
-  Nearest Enemy (the enemy list +0x1c8), Target Friendly (the friendly list +0x1c4); Targeting OFF clears it.
+  Nearest Enemy (the enemy list +0x1c8), Target Friendly (the friendly list +0x1c4). The two cycle keys stay on
+  whichever of those lists was selected most recently. New radar selections use the current radar display radius.
+  Targeting OFF clears the selection.
+  The guided missile definitions AAM, ABM, AGM, ATM, and HATM have effects 70–72 in MstrWpns. Rocket pods and
+  bazookas share some definition classes with them. The retail readme directs guided weapons to the radar target
+  list. In single-player, Target At Reticle is unavailable with a guided missile or mortar selected. Selecting a new object sets its flag bit 18, and the object's brain signals
+  event 27. Recon Bastille Alpha uses that event to count scans of intact structures, including buildings with no
+  destructible hit points.
 - The internal camera inherits the complete posed POV frame (`FUN_10083d30` and `FUN_1007d0e0`). Sniper In / Out
   (`FUN_10116950`) doubles or halves magnification with a 16× projection cap and multiplies the mouse gain by
   0.75 or 1.3333. Imaging System (`FUN_100937f6`) switches the internal view to the alternate green light at
   `DAT_10185888`, with green ambient/diffuse gains of 0.5/0.2.
 - Laser hits are stored in a 32-position ring (`FUN_10117d90` → `FUN_10118c40`). Fire Artillery Strike
   (`FUN_1010a070`) consumes the oldest hit, writes the yellow ALPHA checkpoint in slot 16, and updates its map marker.
+  The disc readme confirms that this leaves the active checkpoint selected. The player can cycle to ALPHA with N.
 - Radar Zoom (`FUN_10112ef0`) increases the radar radius at +0x730 by 50 m. It wraps from 400 m to 50 m. The HUD
   displays the radius. The original Movement Systems HUD starts at 300 m with passive sensors.
 - The HUD toggle cycles three states (global `DAT_101dc338`, `FUN_10063cea`). The seven primary HUD colours come

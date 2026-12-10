@@ -33,6 +33,8 @@ public:
     void setYaw(float y) { yaw_ = y; }
     void setTilt(float pitch, float roll) { pitch_ = pitch; roll_ = roll; }
     void teleport(const Vec3& p) { pos_ = p, vy_ = 0, air_ = false, elevator_ = -1; }
+    void scriptTeleport(const Vec3& position);
+    void scriptOrientation(float yaw, float pitch, float roll);
     void halt() { speed_ = 0, strafe_ = 0; }  // FullStop: motion zeroed on the spot
     void update(float dt, const PlayerInput& in);
     bool active() const { return object_ >= 0; }

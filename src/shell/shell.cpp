@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -59,51 +60,77 @@ std::string hhmmss(float secs) {
     snprintf(b, sizeof b, "%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60);
     return b;
 }
+template <typename Write>
+bool saveFileAtomically(const std::string& path, Write write) {
+    const auto destination = std::filesystem::u8path(path);
+    auto pending = destination;
+    pending += "." + std::to_string(SDL_GetPerformanceCounter()) + ".tmp";
+    std::ofstream file(pending);
+    if (!file) return false;
+    write(file);
+    file.close();
+    std::error_code error;
+    if (file) std::filesystem::rename(pending, destination, error);
+    if (file && !error) return true;
+    std::filesystem::remove(pending, error);
+    return false;
+}
+
 // the campaign's mission order (S2J "Defection" opens; MSN next ids continue it)
 const char* kCampaignStart = "S2J";
 }  // namespace
 
 // ---------------------------------------------------------------- settings
 bool Settings::load(const std::string& path) {
-    std::ifstream f(path);
+    std::ifstream f(std::filesystem::u8path(path));
     if (!f) return false;
     std::string line;
     bindings.setDefaults();
     while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        float v = float(atof(line.c_str() + eq + 1));
-        if (k == "effects") effects = v;
-        else if (k == "dialog") dialog = v;
-        else if (k == "music") music = v;
-        else if (k == "shell") shell = v;
-        else if (k == "external") externalView = v != 0;
-        else if (k == "invert") invertMouse = v != 0;
-        else if (k == "bind" || (k == "bindings" && line.substr(eq + 1) == "empty")) {
-            if (!bindings.loaded()) bindings.beginLoad();
-            if (k == "bind") bindings.loadLine(line.substr(eq + 1));
+        const std::string key = line.substr(0, eq);
+        const std::string value = line.substr(eq + 1);
+        if (key == "data") {
+            dataDir = value;
+            continue;
         }
-        else if (k == "particles") particles = std::clamp(int(v), 0, 2);
-        else if (k == "fullscreen") fullscreen = v != 0;
-        else if (k == "msaa") msaa = int(v) >= 8 ? 8 : int(v) >= 4 ? 4 : int(v) >= 2 ? 2 : 1;
-        else if (k == "moviefilter") movieFilter = std::clamp(int(v), 0, 2);
-        else if (k == "movie43") movie43 = v != 0;
-        else if (k == "data") dataDir = line.substr(eq + 1);
+        if (key == "bind" || (key == "bindings" && value == "empty")) {
+            if (!bindings.loaded()) bindings.beginLoad();
+            if (key == "bind") bindings.loadLine(value);
+            continue;
+        }
+        char* end = nullptr;
+        const float v = std::strtof(value.c_str(), &end);
+        if (end == value.c_str() || !std::isfinite(v)) continue;
+        while (*end == ' ' || *end == '\t' || *end == '\r') ++end;
+        if (*end) continue;
+        if (key == "effects") effects = std::clamp(v, 0.f, 1.f);
+        else if (key == "dialog") dialog = std::clamp(v, 0.f, 1.f);
+        else if (key == "music") music = std::clamp(v, 0.f, 1.f);
+        else if (key == "shell") shell = std::clamp(v, 0.f, 1.f);
+        else if (key == "external") externalView = v != 0;
+        else if (key == "invert") invertMouse = v != 0;
+        else if (key == "particles") particles = int(std::clamp(v, 0.f, 2.f));
+        else if (key == "fullscreen") fullscreen = v != 0;
+        else if (key == "trilinear") trilinear = v != 0;
+        else if (key == "msaa") msaa = v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 1;
+        else if (key == "moviefilter") movieFilter = int(std::clamp(v, 0.f, 2.f));
+        else if (key == "movie43") movie43 = v != 0;
     }
     return true;
 }
 
 bool Settings::save(const std::string& path) const {
-    std::ofstream f(path);
-    if (!f) return false;
-    f << "effects=" << effects << "\ndialog=" << dialog << "\nmusic=" << music << "\nshell=" << shell << "\nexternal=" << externalView
-      << "\ninvert=" << invertMouse << "\nparticles=" << particles << "\nfullscreen=" << fullscreen
-      << "\nmsaa=" << msaa << "\nmoviefilter=" << movieFilter << "\nmovie43=" << movie43 << "\n";
-    if (!dataDir.empty()) f << "data=" << dataDir << "\n";
-    if (bindings.list.empty()) f << "bindings=empty\n";
-    for (const std::string& b : bindings.serialize()) f << "bind=" << b << "\n";
-    return true;
+    return saveFileAtomically(path, [&](std::ostream& f) {
+        f << "effects=" << effects << "\ndialog=" << dialog << "\nmusic=" << music << "\nshell=" << shell << "\nexternal=" << externalView
+          << "\ninvert=" << invertMouse << "\nparticles=" << particles << "\nfullscreen=" << fullscreen
+          << "\nmsaa=" << msaa << "\ntrilinear=" << trilinear << "\nmoviefilter=" << movieFilter << "\nmovie43=" << movie43 << "\n";
+        if (!dataDir.empty()) f << "data=" << dataDir << "\n";
+        if (bindings.list.empty()) f << "bindings=empty\n";
+        for (const std::string& b : bindings.serialize()) f << "bind=" << b << "\n";
+    });
 }
 
 // ---------------------------------------------------------------- setup
@@ -516,10 +543,13 @@ void Shell::graphicsOptions() {
                [&] { app_.settings.movieFilter = (app_.settings.movieFilter + 1) % 3; });
         option(220, "MOVIE SCREEN", app_.settings.movie43 ? "4:3 (ORIGINAL)" : "FILL WINDOW",
                [&] { app_.settings.movie43 = !app_.settings.movie43; });
+        option(270, "TRILINEAR FILTERING", app_.settings.trilinear ? "ON" : "OFF",
+               [&] { app_.settings.trilinear = !app_.settings.trilinear; });
     }
     if (ui_.clicked(b + "accept")) {
         editing = false;
         app_.r.setSamples(app_.settings.msaa);
+        app_.r.setTrilinear(app_.settings.trilinear);
         SDL_SetWindowFullscreen(app_.win, app_.settings.fullscreen);
         app_.settings.save(app_.prefDir + "settings.cfg");
         go(Scr::Options);
@@ -567,11 +597,10 @@ void Shell::controls() {
         std::string error = dialog->error;
         if (!dialog->path.empty()) {
             if (dialog->save) {
-                std::ofstream file(dialog->path);
-                if (bs.list.empty()) file << "bindings=empty\n";
-                else for (const auto& row : bs.serialize()) file << "bind=" << row << '\n';
-                file.close();
-                if (!file) error = "Could not save the binding profile.";
+                if (!saveFileAtomically(dialog->path, [&](std::ofstream& file) {
+                    if (bs.list.empty()) file << "bindings=empty\n";
+                    else for (const auto& row : bs.serialize()) file << "bind=" << row << '\n';
+                })) error = "Could not save the binding profile.";
             } else {
                 Bytes data;
                 if (!readFile(dialog->path, data) || !bs.importProfile(std::string(data.begin(), data.end())))
@@ -2746,7 +2775,7 @@ void Shell::instantAction() {
 
 // ---------------------------------------------------------------- saves
 void Shell::loadInstantSetup() {
-    std::ifstream file(app_.prefDir + "instant-action.txt");
+    std::ifstream file(std::filesystem::u8path(app_.prefDir + "instant-action.txt"));
     int version, waves;
     std::string arena;
     if (!(file >> version >> waves >> std::quoted(arena)) || version != 1) return;
@@ -2781,23 +2810,15 @@ void Shell::loadInstantSetup() {
 }
 
 void Shell::saveInstantSetup() const {
-    const std::string path = app_.prefDir + "instant-action.txt";
-    const std::string pending = path + "." + std::to_string(SDL_GetPerformanceCounter()) + ".tmp";
-    std::ofstream file(pending);
-    if (!file) return;
     const std::string arena = size_t(iaMap_) < data_.iaMaps.size() ? data_.iaMaps[size_t(iaMap_)] : std::string{};
-    file << 1 << ' ' << iaWaves_ << ' ' << std::quoted(arena) << '\n';
-    for (const auto* slots : {&iaSquad_, &iaEnemies_})
-        for (const auto& slot : *slots)
-            file << int(slot.used) << ' ' << std::quoted(slotChassisName(slot)) << ' ' << std::quoted(slotVariantName(slot)) << ' '
-                 << std::quoted(refitString(slot)) << ' ' << std::quoted(restatString(slot)) << '\n';
-    file.close();
-    std::error_code error;
-    if (file) std::filesystem::rename(pending, path, error);
-    if (!file || error) {
-        SDL_Log("Unable to save Instant Action setup");
-        std::filesystem::remove(pending, error);
-    }
+    const bool saved = saveFileAtomically(app_.prefDir + "instant-action.txt", [&](std::ostream& file) {
+        file << 1 << ' ' << iaWaves_ << ' ' << std::quoted(arena) << '\n';
+        for (const auto* slots : {&iaSquad_, &iaEnemies_})
+            for (const auto& slot : *slots)
+                file << int(slot.used) << ' ' << std::quoted(slotChassisName(slot)) << ' ' << std::quoted(slotVariantName(slot)) << ' '
+                     << std::quoted(refitString(slot)) << ' ' << std::quoted(restatString(slot)) << '\n';
+    });
+    if (!saved) SDL_Log("Unable to save Instant Action setup");
 }
 
 std::string Shell::campaignDestination() const {
@@ -2818,7 +2839,7 @@ void Shell::autosave(char kind, const std::string& resume) {
 
 void Shell::loadRoster() {
     roster_.clear();
-    std::ifstream f(app_.prefDir + "pilots.txt");
+    std::ifstream f(std::filesystem::u8path(app_.prefDir + "pilots.txt"));
     std::string line;
     CampaignPilot* p = nullptr;
     while (std::getline(f, line)) {
@@ -2861,20 +2882,21 @@ void Shell::loadRoster() {
 }
 
 void Shell::saveRoster() {
-    std::ofstream f(app_.prefDir + "pilots.txt");
-    if (!f) return;
-    for (auto& p : roster_) {
-        f << "[pilot]\nname=" << p.name << "\nchassis=" << p.chassis << "\nvariant=" << p.variant << "\nmission=" << p.mission
-          << "\nlost=" << join(p.lost, ',') << "\nsquad=" << join(p.squad, ',') << "\nkills=" << p.kills << "\nsorties=" << p.sorties
-          << "\ndeaths=" << p.deaths << "\nshots=" << p.shots << "\nhits=" << p.hits << "\ndifficulty=" << p.difficulty << "\n";
-        if (!p.refit.empty()) f << "refit=" << p.refit << "\n";
-        if (!p.restat.empty()) f << "restat=" << p.restat << "\n";
-        for (auto& s : p.saves) {
-            f << "save=" << s.mission << "|" << s.kind << "|" << s.date << "|" << join(s.lost, ',');
-            if (!s.resume.empty()) f << "|" << s.resume;
-            f << "\n";
+    const bool saved = saveFileAtomically(app_.prefDir + "pilots.txt", [&](std::ostream& f) {
+        for (auto& p : roster_) {
+            f << "[pilot]\nname=" << p.name << "\nchassis=" << p.chassis << "\nvariant=" << p.variant << "\nmission=" << p.mission
+              << "\nlost=" << join(p.lost, ',') << "\nsquad=" << join(p.squad, ',') << "\nkills=" << p.kills << "\nsorties=" << p.sorties
+              << "\ndeaths=" << p.deaths << "\nshots=" << p.shots << "\nhits=" << p.hits << "\ndifficulty=" << p.difficulty << "\n";
+            if (!p.refit.empty()) f << "refit=" << p.refit << "\n";
+            if (!p.restat.empty()) f << "restat=" << p.restat << "\n";
+            for (auto& s : p.saves) {
+                f << "save=" << s.mission << "|" << s.kind << "|" << s.date << "|" << join(s.lost, ',');
+                if (!s.resume.empty()) f << "|" << s.resume;
+                f << "\n";
+            }
         }
-    }
+    });
+    if (!saved) SDL_Log("Unable to save campaign pilots");
 }
 
 }  // namespace hg2
