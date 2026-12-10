@@ -42,10 +42,19 @@ included: you need your own copy of Heavy Gear II (see the README's "Setting up 
 
 ### Verification
 
-- Replay all 84 mission scenarios from the original disc data and decode its 29 videos.
-- Verify scripted objectives and outcomes in assisted runs of the weapons and stealth tutorials, Assassination,
-  the APC mission, Paladin Lots, the space airlock, and the campaign finale. Exercise campaign save and resume across
-  mission transitions.
+- Ran all 84 disc scenarios on Linux and on Windows under Wine. The Linux build also passed all 84 sanitizer
+  checks. Decoded all 29 disc videos and compared their frames and audio with FFmpeg.
+- Verified the save and debrief flow through all 21 main campaign stages using controlled outcomes, including a
+  restart midway. Resumed campaign saves in both directions between Linux and Windows under Wine.
+- Verified objectives and outcomes in assisted runs of the weapons and stealth tutorials, Assassination, the APC
+  mission, Paladin Lots, the space airlock, and the campaign finale.
+- Checked win and loss outcomes in all 15 Instant Action arenas. Exercised all 85 named weapons in ground and
+  space scenarios and checked import and export for all 51 nonempty retail controller profiles.
+
+### Remaining single-player parity gaps
+
+- Vehicle shadows and detail textures are still missing. The data-only ISO limited the comparison with the original
+  game and its CD soundtrack.
 
 ## 0.32.0 - 2026-12-02
 
