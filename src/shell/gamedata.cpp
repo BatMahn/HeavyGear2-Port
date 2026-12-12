@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -114,6 +115,30 @@ bool GameData::load(const FileSystem& f) {
         c.u32();
         uint32_t n = c.u32();
         for (uint32_t i = 0; i < n && !c.bad && i < 1024; i++) weaponFiles.push_back(upper(c.str()));
+        // After the filenames, the four weapon categories carry ammo units and their conversion to rounds.
+        const uint32_t categories = c.u32();
+        for (uint32_t group = 0; group < categories && group < 16 && !c.bad; group++) {
+            c.u32();
+            c.str();
+            const uint32_t items = c.u32();
+            for (uint32_t item = 0; item < items && item < 128 && !c.bad; item++) {
+                AmmoType ammo;
+                ammo.family = int(c.u32());
+                c.u32();
+                const uint32_t id = c.u32();
+                c.u32();
+                for (int field = 0; field < 4; field++) c.str();
+                const uint32_t mounts = c.u32();
+                ammo.initial = int(c.u32()), ammo.maximum = int(c.u32()), ammo.scale = int(c.u32());
+                for (uint32_t mount = 0; mount < mounts && mount < 128 && !c.bad; mount++) {
+                    c.u32(), c.u8(), c.u8(), c.u32();
+                }
+                if (!c.bad && id < 128 && ammo.scale > 0 && ammo.maximum > 0) {
+                    if (ammoTypes_.size() <= id) ammoTypes_.resize(id + 1);
+                    ammoTypes_[id] = ammo;
+                }
+            }
+        }
     }
     // gear-lab tables
     if (f.read("WPNTABLE.TXT", b) && header(b)) {
@@ -125,11 +150,21 @@ bool GameData::load(const FileSystem& f) {
             w.base = int(c.u32());
             uint32_t raw = c.u32();
             memcpy(&w.perRound, &raw, 4);
-            c.u32(), c.u32();
+            w.size = int(c.u32());
+            c.u32();
             if (id >= 0 && id < 0x5a && !c.bad) {
                 if (wpnTable.size() <= size_t(id)) wpnTable.resize(size_t(id) + 1);
                 wpnTable[size_t(id)] = w;
             }
+        }
+    }
+    if (f.read("AMMLDTBL.TXT", b) && header(b)) {
+        Cur c(b, 5);
+        const uint32_t sizes = c.u32(), differences = c.u32();
+        if (sizes > 0 && sizes <= 64 && differences > 0 && differences <= 64 && b.size() - c.p >= sizes * differences * 4) {
+            ammoLimits_.assign(sizes, std::vector<int>(differences));
+            for (auto& row : ammoLimits_)
+                for (int& quantity : row) quantity = int(c.u32());
         }
     }
     if (f.read("PERKSTBL.TXT", b) && header(b)) {
@@ -278,17 +313,43 @@ bool GameData::variant(const std::string& file, std::vector<VarWeapon>& out) con
     return true;
 }
 
-VarRecord GameData::withWeapons(const VarRecord& v, const std::vector<std::pair<int, int>>& weapons) const {
-    VarRecord r = v;
-    r.weapons.clear();
-    for (auto& [slot, wi] : weapons) {
-        if (wi < 0 || size_t(wi) >= weaponFiles.size()) continue;
-        VarWeapon w{slot, weaponFiles[size_t(wi)]};
-        auto it = wpnInfo.find(w.wpn);
-        if (it != wpnInfo.end()) w.tableId = it->second.first, w.ammo = it->second.second;
-        r.weapons.push_back(w);
+VarRecord GameData::withWeapons(const VarRecord& v, const std::vector<VariantMount>& weapons) const {
+    VarRecord result = v;
+    result.weapons.clear();
+    const bool hasStockRows = v.weapons.size() <= weapons.size() &&
+        std::equal(v.weapons.begin(), v.weapons.end(), weapons.begin(),
+                   [](const VarWeapon& stock, const VariantMount& refit) { return stock.slot == refit.slot; });
+    auto stock = v.weapons;
+    for (size_t row = 0; row < weapons.size(); row++) {
+        const auto& mount = weapons[row];
+        if (mount.weapon < 0 || size_t(mount.weapon) >= weaponFiles.size()) continue;
+        VarWeapon weapon{mount.slot, weaponFiles[size_t(mount.weapon)]};
+        weapon.stockAmmo = false;
+        if (hasStockRows && row < v.weapons.size() && v.weapons[row].wpn == weapon.wpn) {
+            weapon = v.weapons[row];
+        } else if (!hasStockRows) {
+            const auto original = std::find_if(stock.begin(), stock.end(), [&](const VarWeapon& entry) {
+                return entry.slot == weapon.slot && entry.wpn == weapon.wpn;
+            });
+            if (original != stock.end()) {
+                weapon = *original;
+                stock.erase(original);
+            }
+        }
+        if (!weapon.stockAmmo) {
+            const auto it = wpnInfo.find(weapon.wpn);
+            if (it != wpnInfo.end()) weapon.tableId = it->second.first, weapon.ammo = it->second.second;
+        }
+        if (mount.rounds > 0) {
+            const auto capacity = ammoRange(weapon, v.size);
+            if (capacity.maximum > 0) {
+                weapon.rounds = std::min(mount.rounds, capacity.maximum);
+                weapon.ammo = float(weapon.rounds) / float(ammoTypes_[size_t(weapon.tableId)].scale);
+            }
+        }
+        result.weapons.push_back(std::move(weapon));
     }
-    return r;
+    return result;
 }
 
 // Perk / flaw cost: PERKSTBL expressions are postfix token lists (FUN_100e1017): numbers, the gear's values
@@ -448,26 +509,37 @@ int GameData::weaponIndex(const std::string& wpn) const {
 }
 
 int GameData::startingRounds(const VarWeapon& weapon) const {
-    // The original Gear Lab converts each variant's ammunition to rounds with a per-weapon multiplier
-    // (shell.dll FUN_1006f3e4). These multipliers are confirmed against stock single-player loadouts.
-    static constexpr std::pair<int, int> multipliers[] = {
-        {4, 2},   // APGL
-        {8, 5},   // DPG
-        {18, 1},  // hand grenade
-        {20, 4},  // gatling laser
-        {22, 1},  // heavy hand grenade
-        {40, 5},  // light autocannon
-        {56, 2},  // 24-round light rocket pack
-        {57, 2},  // 32-round light rocket pack
-        {70, 2},  // 36-round medium rocket pack
-    };
-    for (const auto& [id, multiplier] : multipliers) {
-        if (weapon.tableId != id) continue;
-        double rounds = std::round(double(weapon.ammo) * multiplier);
-        if (rounds >= 0 && rounds <= std::numeric_limits<int>::max()) return int(rounds);
-        break;
-    }
-    return -1;
+    if (weapon.rounds >= 0) return weapon.rounds;
+    if (!weapon.stockAmmo || size_t(weapon.tableId) >= ammoTypes_.size()) return -1;
+    const auto& ammo = ammoTypes_[size_t(weapon.tableId)];
+    if (ammo.scale <= 0 || ammo.family == 0xc2) return -1;  // melee
+    const double rounds = std::round(double(weapon.ammo) * ammo.scale);
+    return rounds >= 0 && rounds <= std::numeric_limits<int>::max() ? int(rounds) : -1;
+}
+
+GameData::AmmoRange GameData::ammoRange(const VarWeapon& weapon, int gearSize) const {
+    const size_t id = size_t(weapon.tableId);
+    if (id >= ammoTypes_.size() || id >= wpnTable.size()) return {};
+    const auto& ammo = ammoTypes_[id];
+    const int size = wpnTable[id].size;
+    if (ammo.family == 0xc2 || ammo.scale <= 0 || size < 1 || size > gearSize || size_t(size) > ammoLimits_.size()) return {};
+    const auto& quantities = ammoLimits_[size_t(size - 1)];
+    const int maximum = std::min(ammo.maximum, quantities[std::min(size_t(gearSize - size), quantities.size() - 1)]);
+    if (maximum < 1 || maximum > std::numeric_limits<int>::max() / ammo.scale) return {};
+    const int maxRounds = maximum * ammo.scale;
+    const int mountedRounds = startingRounds(weapon);
+    const int current = mountedRounds < 0 ? std::clamp(ammo.initial, 0, maximum) * ammo.scale : mountedRounds;
+    return {std::clamp(current, 1, maxRounds), maxRounds};
+}
+
+int GameData::replacementRounds(int weaponIndex, int gearSize) const {
+    if (size_t(weaponIndex) >= weaponFiles.size()) return -1;
+    const auto& name = weaponFiles[size_t(weaponIndex)];
+    const auto info = wpnInfo.find(name);
+    if (info == wpnInfo.end()) return -1;
+    const VarWeapon weapon{0, name, info->second.first, 0.f, false};
+    const auto range = ammoRange(weapon, gearSize);
+    return range.maximum > 0 ? range.current : -1;
 }
 
 std::string GameData::text(const std::string& file) const {

@@ -70,10 +70,10 @@ bool Ui::clicked(const std::string& path) const {
                              clicked_[clicked_.size() - p.size() - 1] == '.');
 }
 
-bool Ui::keyPressed(int k) const { return std::find(keys_.begin(), keys_.end(), k) != keys_.end(); }
+bool Ui::keyPressed(int k) const { return !inputBlocked_ && std::find(keys_.begin(), keys_.end(), k) != keys_.end(); }
 
 void Ui::playSound(const std::string& wav, float vol) {
-    if (audio_ && !wav.empty()) audio_->play(wav, vol * shellVolume);
+    if (audio_ && !wav.empty()) audio_->play(wav, vol);
 }
 
 // ---------------------------------------------------------------- drawing primitives
@@ -426,15 +426,15 @@ void Ui::drawNode(const LdlNode* n, const std::string& path, const UiRect& r, in
     bool button = isButton(n);
     bool dis = !ldl_.getBool(n, "enabled", true);
     if (auto it = disabled.find(path); it != disabled.end()) dis = it->second;
-    bool hover = !dis && r.contains(mx_, my_);
+    bool hover = !dis && r.contains(mouseX(), mouseY());
     bool sel = false;
     if (auto it = selected.find(path); it != selected.end()) sel = it->second;
-    bool held = button && down_ && pressedOn_ == path;
+    bool held = button && mouseHeld() && pressedOn_ == path;
     if (button && hover) {
         hot_ = path;
         if (lastHot_ != path) playSound(ldl_.getStr(n, "activatesound"), 0.6f);
-        if (pressed_) pressedOn_ = path;
-        if (released_ && pressedOn_ == path) {
+        if (mousePressed()) pressedOn_ = path;
+        if (mouseReleased() && pressedOn_ == path) {
             clicked_ = path;
             playSound(ldl_.getStr(n, "executesound"));
         }
@@ -481,7 +481,7 @@ int Ui::listbox(const std::string& lbPath, const std::vector<std::string>& items
     UiRect area{r.x + ix, r.y + iy + hy, iw, r.h - iy - hy - 6};
     int visible = std::max(1, int(area.h / ih));
     int maxScroll = std::max(0, int(items.size()) - visible);
-    if (area.contains(mx_, my_) && wheel_ != 0) scroll -= int(wheel_ > 0 ? 1 : -1);
+    if (area.contains(mouseX(), mouseY()) && wheelDelta() != 0) scroll -= int(wheelDelta() > 0 ? 1 : -1);
     scroll = std::clamp(scroll, 0, maxScroll);
     TextStyle st = style(it);
     int result = -1;
@@ -489,7 +489,7 @@ int Ui::listbox(const std::string& lbPath, const std::vector<std::string>& items
     for (int i = 0; i < visible && scroll + i < int(items.size()); i++) {
         int idx = scroll + i;
         UiRect ir{area.x, area.y + float(i) * ih, area.w, ih};
-        bool hov = ir.contains(mx_, my_);
+        bool hov = ir.contains(mouseX(), mouseY());
         if (idx == sel || hov) {
             if (!hl.empty()) image(hl, ir.x, ir.y, ir.w, ir.h, idx == sel ? 0xffffffffu : 0xffffff90u, "stretch");
             else rect(ir.x, ir.y, ir.w, ir.h, idx == sel ? 0x2050a0a0u : 0x20509060u);
@@ -501,23 +501,23 @@ int Ui::listbox(const std::string& lbPath, const std::vector<std::string>& items
         } else {
             textBox(items[size_t(idx)], ir, st, col);
         }
-        if (hov && released_ && pressedOn_ == "#lb" + lbPath) {
+        if (hov && mouseReleased() && pressedOn_ == "#lb" + lbPath) {
             result = idx;
             playSound(ldl_.getStr(lb, "executesound", "general.wav"));
         }
-        if (hov && pressed_) pressedOn_ = "#lb" + lbPath;
+        if (hov && mousePressed()) pressedOn_ = "#lb" + lbPath;
     }
     if (maxScroll > 0) {  // scroll bar: arrows and a thumb along the right edge
         float sx = authoredWidth ? area.x + area.w : r.x + r.w - 14;
         float top = area.y, bot = area.y + area.h;
         image("SSBR001X.TGA", sx, top + 12, 12, std::max(0.f, bot - top - 24), 0xffffffffu, "tile");
         UiRect up{sx, top, 12, 12}, dn{sx, bot - 12, 12, 12};
-        image(up.contains(mx_, my_) ? "SSAR001M.TGA" : "SSAR001U.TGA", up.x, up.y);
-        image(dn.contains(mx_, my_) ? "SSAR002M.TGA" : "SSAR002U.TGA", dn.x, dn.y);
+        image(up.contains(mouseX(), mouseY()) ? "SSAR001M.TGA" : "SSAR001U.TGA", up.x, up.y);
+        image(dn.contains(mouseX(), mouseY()) ? "SSAR002M.TGA" : "SSAR002U.TGA", dn.x, dn.y);
         float t = float(scroll) / float(maxScroll);
         image("SSBT001U.TGA", sx, top + 12 + t * std::max(0.f, bot - top - 35), 12, 11);
-        if (pressed_ && up.contains(mx_, my_)) scroll = std::max(0, scroll - 1), playSound("scrollbar.wav");
-        if (pressed_ && dn.contains(mx_, my_)) scroll = std::min(maxScroll, scroll + 1), playSound("scrollbar.wav");
+        if (mousePressed() && up.contains(mouseX(), mouseY())) scroll = std::max(0, scroll - 1), playSound("scrollbar.wav");
+        if (mousePressed() && dn.contains(mouseX(), mouseY())) scroll = std::min(maxScroll, scroll + 1), playSound("scrollbar.wav");
     }
     return result;
 }
@@ -530,25 +530,25 @@ void Ui::scrollText(const std::string& s, const UiRect& r, const TextStyle& st, 
     // measure first (draws nothing when every line is skipped)
     textBox(s, tr, st, st.color, 1 << 20, &total);
     int maxScroll = std::max(0, total - visible);
-    if (r.contains(mx_, my_) && wheel_ != 0) scroll -= int(wheel_ > 0 ? 3 : -3);
+    if (r.contains(mouseX(), mouseY()) && wheelDelta() != 0) scroll -= int(wheelDelta() > 0 ? 3 : -3);
     scroll = std::clamp(scroll, 0, maxScroll);
     textBox(s, tr, st, st.color, scroll);
     if (maxScroll > 0) {
         float sx = r.x + r.w - 12;
         image("SSBR001X.TGA", sx, r.y + 12, 12, std::max(0.f, r.h - 24), 0xffffffffu, "tile");
         UiRect up{sx, r.y, 12, 12}, dn{sx, r.y + r.h - 12, 12, 12};
-        image(up.contains(mx_, my_) ? "SSAR001M.TGA" : "SSAR001U.TGA", up.x, up.y);
-        image(dn.contains(mx_, my_) ? "SSAR002M.TGA" : "SSAR002U.TGA", dn.x, dn.y);
+        image(up.contains(mouseX(), mouseY()) ? "SSAR001M.TGA" : "SSAR001U.TGA", up.x, up.y);
+        image(dn.contains(mouseX(), mouseY()) ? "SSAR002M.TGA" : "SSAR002U.TGA", dn.x, dn.y);
         float t = float(scroll) / float(maxScroll);
         image("SSBT001U.TGA", sx, r.y + 12 + t * std::max(0.f, r.h - 35), 12, 11);
-        if (pressed_ && up.contains(mx_, my_)) scroll = std::max(0, scroll - 3), playSound("scrollbar.wav");
-        if (pressed_ && dn.contains(mx_, my_)) scroll = std::min(maxScroll, scroll + 3), playSound("scrollbar.wav");
+        if (mousePressed() && up.contains(mouseX(), mouseY())) scroll = std::max(0, scroll - 3), playSound("scrollbar.wav");
+        if (mousePressed() && dn.contains(mouseX(), mouseY())) scroll = std::min(maxScroll, scroll + 3), playSound("scrollbar.wav");
     }
 }
 
 bool Ui::textField(std::string& value, const UiRect& r, const TextStyle& st, size_t maxLen, bool focused) {
     bool enter = false;
-    if (focused) {
+    if (focused && !inputBlocked_) {
         for (unsigned char c : typed_)
             if (c >= 32 && c < 127 && value.size() < maxLen) value += char(c);
         if (keyPressed(SDLK_BACKSPACE) && !value.empty()) value.pop_back();

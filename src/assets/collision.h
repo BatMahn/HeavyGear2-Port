@@ -30,7 +30,11 @@ struct CollHit {
 
 struct CollMesh {
     std::vector<CollTri> tris;
-    struct Node { Vec3 lo, hi; int left = -1, right = -1; uint32_t first = 0, count = 0; };
+    struct Node {
+        Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+        int left = -1, right = -1;
+        uint32_t first = 0, count = 0;
+    };
     std::vector<Node> nodes;
     Vec3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};  // bounds of all polygons
     bool empty() const { return tris.empty(); }

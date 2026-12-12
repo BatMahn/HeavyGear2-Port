@@ -5,6 +5,60 @@ Heavy Gear II native port - https://github.com/BatMahn/HeavyGear2-Port
 Each release's source and the macOS / Linux / Windows builds are on the GitHub releases page. No game data is ever
 included: you need your own copy of Heavy Gear II (see the README's "Setting up the game folder").
 
+## Unreleased
+
+- Restored the disc's mission loading emblem. Its blue lightning bolt fills from left to right during a
+  2.5-second loading screen for single-player missions.
+- Instant Action puts the player and opposition on their original teams and uses each team's spawn points.
+  Enemy gears can pursue low-signal contacts and prioritize exposed targets.
+- When all Instant Action spawn points for an enemy are blocked, its next life begins at its wreck.
+- Squadmates stop shooting on Hold Fire even when they already have an Attack order.
+- Multiplayer arena starts and respawns use the arena's placed headings.
+- Multiplayer preserves a refit that removes every mounted weapon through the lobby, launch, and respawn.
+- Reinforcements discard old script focus references when a unit is recycled. The tanks in Rendezvous with
+  Colesto now activate when approached at the original distance.
+- Pseudo Gommorrah detects the selected target and advances its targeting lesson. Scripted observers can
+  report seeing or losing their focus target again.
+- Selecting the mission target triggers the original discovery dialogue in S01 and unlocks the APC objectives in S17.
+- Reaching a scripted checkpoint advances the original patrol sequence in S07 and sends the arrival signals in S08.
+- Wingmen can trigger the authored proximity events that watch for any member of the player's squad.
+- Escorts can fire while following scripted routes when the mission orders them to.
+- Recycled Frames count toward the final objective in S30, so it can complete after the replacements are destroyed.
+- Scripted teleports use the authored facing, including the asteroid bomb's tilt in S37, and clear prior momentum.
+- Scripted cameras use the authored path speeds and honor explicit time limits.
+- Fire Support Tactical and Terrain Tactical alert nearby guards when their communications buildings take damage.
+- Fire Support Tactical starts with the original ammunition in the LPA and both medium mortars.
+  Terrain Tactical starts with the original ammunition in the MAAC and MBZK.
+- Mortars arc toward the original aim point under gravity and keep their authored range in space.
+- Light autocannon bursts keep their authored firing interval at both 30 and 60 simulation updates per second.
+- Pseudo Gommorrah's training gear starts with its built-in HAND and no mounted weapons.
+- Mission-authored infantry, vehicles, and turrets use their local weapons and ammunition. Shots now travel
+  through the final movement step that crosses the range limit, as in the Windows game. Destroyed gears
+  stay on platforms and elevators that support them.
+- Mounted turrets aim from their authored elevation, and elevated infantry start on their support surfaces.
+- Combat walkers use the original forward movement pattern when firing on the move.
+- In Space training, magnetic boots stay released for two seconds after a jump and only pull the gear toward
+  surfaces its feet can contact. Free flight coasts without atmospheric drag and keeps its 20 m/s speed limit
+  in every direction. Gears can walk and turn along hull walls and ceilings after attaching to them, and recoil
+  when they hit a hull surface nose-first.
+- Detected Frames can be selected from the radar target list.
+- Scripted guard notifications use the original contact distances, including diagonal approaches.
+- Changing a chassis or variant clears the previous refit. Launches preserve an empty refit and retain stock
+  starting ammunition for unchanged weapons. The Gear Lab keeps the chassis' built-in manipulator arms.
+- Empty hardpoints remain available for individual refits in the Gear Lab.
+- The Gear Lab lets players set ammunition per mount and preserves the selected counts when a match starts.
+- Load Game restores the saved gear and squad. Cancelling Squad Detail or the Gear Lab discards changes made there.
+- Training missions launch from the mission list with their authored squad. Continuing after a training debrief
+  returns to the list.
+- Inactive Instant Action slots can be configured before being activated. Dropdown clicks stay with the open menu.
+- Aborting Instant Action returns to the existing setup. Its cockpit shows the arena name after leaving another briefing.
+- The shell volume slider applies one gain, updates the menu hum as it changes, and restores the previous gain on Cancel.
+- Closing the game from Options discards unaccepted edits. Interrupted profile writes preserve the previous save.
+- Pause menu buttons respond to a click at the pointer's position even when the pointer hasn't moved.
+- New joystick bindings distinguish between identical controllers that lack serial numbers. Imported disc profiles
+  retain their hat-switch controls.
+- Reusing the active graphics pipeline reduces memory retained by Vulkan across repeated mission loads.
+
 ## 0.32.0 - 2026-12-02
 
 ### Single-player missions

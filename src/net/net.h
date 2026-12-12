@@ -43,6 +43,8 @@ struct NetGear {           // a player's gear as the shell chose it
     bool hasSystems = false;
     int sensors = 0, maneuver = 0;
     uint32_t perks = 0, flaws = 0;
+    bool hasLoadout = false;  // An empty refit must not fall back to the chassis weapons.
+    std::vector<int> startingAmmo;  // One value per mount, or empty for legacy defaults.
 };
 struct NetPlayer {
     int id = -1;           // 0 = host

@@ -23,11 +23,14 @@ class Particles;
 enum UnitEvent {
     EV_DAMAGED = 2,          // light hit (3 medium, 4 heavy) — FUN_10058fd0
     EV_DESTROYED = 5,
+    EV_FOUNTAIN_RECYCLED = 10,
     EV_HIT = 11,             // took a hit
     EV_HIT_BY_USER = 12,     // while the user is shooting it
     EV_PATH_END = 13,
     EV_ENEMY_IN = 15, EV_ENEMY_OUT = 17,
     EV_FRIEND_IN = 19, EV_FRIEND_OUT = 21,
+    EV_USER_TARGETED = 27,
+    EV_ANY_DAMAGE = 28,
     EV_COMBAT_START = 29, EV_COMBAT_END = 30,
 };
 
@@ -57,6 +60,7 @@ public:
 
     // Script orders
     void sleep(int object, bool on);
+    void setScriptOrderFlags(int object, uint32_t flags);
     void gotoPoint(int object, const Vec3& p);
     bool followPath(int object, const std::string& path);
     bool assignPath(int object, const std::string& path);  // AssignPath: the path a PathFollow tactic walks
@@ -104,8 +108,11 @@ public:
     int squadSize(int leader, int group = -1, int member = -1) const;
     void setAutoSleep(int object, bool on) { if (Unit* u = find(object)) u->autoSleep = on, u->dozing = u->dozing && on; }
     bool dozing(int object) const { const Unit* u = find(object); return u && u->dozing; }
+    float visibilityRange(int object) const { const Unit* u = find(object); return u ? u->visRange : 250.f; }
     bool teleport(int object, const Vec3& p, bool snapToTerrain = true);
     bool face(int object, const Vec3& p);
+    bool orientation(int object, Vec3& angles) const;
+    void setOrientation(int object, float yaw, float pitch, float roll);
     int relation(int object, int ref) const;
     // Team alert levels (scripts number teams from 0: mission team - 99)
     void setDefcon(int team, int level, int mode);
@@ -138,6 +145,7 @@ private:
         int forced = -1;            // Attack() / squad Attack target, kept (brain +0xa4) until it dies
         std::vector<Vec3> path;     // FollowPath / goto waypoints
         size_t pathIdx = 0;
+        uint32_t scriptOrderFlags = 0, pathFlags = 0;
         std::vector<Vec3> route;    // the last path given: PathFollow1/2 keep walking it
         int routeIdx = -1;
         bool hop = false, assigned = false;

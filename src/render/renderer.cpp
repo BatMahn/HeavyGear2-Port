@@ -442,10 +442,18 @@ bool Renderer::beginFrame(const FrameParams& fp) {
     dt.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     dt.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
     pass_ = SDL_BeginGPURenderPass(cmd_, &ct, 1, &dt);
+    boundPipeline_ = nullptr;
     FSUniforms fu{{fp.fogColor.x, fp.fogColor.y, fp.fogColor.z, fp.fogIntensity},
                   {fp.fogStart, fp.fogEnd, 0.5f, 1.f}};
     SDL_PushGPUFragmentUniformData(cmd_, 0, &fu, sizeof(fu));
     return true;
+}
+
+void Renderer::bindPipeline(SDL_GPUGraphicsPipeline* pipeline) {
+    // SDL's Vulkan backend invalidates descriptor bindings each time a pipeline is bound.
+    if (boundPipeline_ == pipeline) return;
+    SDL_BindGPUGraphicsPipeline(pass_, pipeline);
+    boundPipeline_ = pipeline;
 }
 
 void Renderer::draw(const GpuMesh* mesh, const Mat4& model, bool lit, float alpha, bool fog, bool background, int textureOverride) {
@@ -463,13 +471,18 @@ void Renderer::draw(const GpuMesh* mesh, const Mat4& model, bool lit, float alph
     SDL_PushGPUVertexUniformData(cmd_, 0, &u, sizeof(u));
     SDL_GPUBufferBinding vb{mesh->vb, 0};
     for (int pass = 0; pass < 2; pass++) {
-        SDL_BindGPUGraphicsPipeline(pass_, background ? background_ : pass ? blended_ : opaque_);
-        SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
+        SDL_GPUGraphicsPipeline* pipeline = background ? background_ : pass ? blended_ : opaque_;
         FSUniforms fu{{fp_.fogColor.x, fp_.fogColor.y, fp_.fogColor.z, fog ? fp_.fogIntensity : 0.f},
                       {fp_.fogStart, fp_.fogEnd, 0.f, alpha}};
+        bool drewBatch = false;
         for (auto& b : mesh->batches) {
             bool isBlend = !background && (b.blend || alpha < 1.f || textureOverride >= 0);
             if (isBlend != (pass == 1) || !b.count) continue;
+            if (!drewBatch) {
+                bindPipeline(pipeline);
+                SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
+                drewBatch = true;
+            }
             fu.fogRange[2] = b.alphaTest ? 0.5f : 0.f;
             SDL_PushGPUFragmentUniformData(cmd_, 0, &fu, sizeof(fu));
             int t = textureOverride >= 0 ? textureOverride : (b.texture >= 0 && b.texture < int(textures_.size())) ? b.texture : white_;
@@ -493,7 +506,7 @@ void Renderer::drawDynamic() {
     FSUniforms fu{{fp_.fogColor.x, fp_.fogColor.y, fp_.fogColor.z, fp_.fogIntensity}, {fp_.fogStart, fp_.fogEnd, 0.f, 1.f}};
     for (auto& b : dynamicBatches_) {
         if (!b.count || b.first + b.count > dynamicCount_) continue;
-        SDL_BindGPUGraphicsPipeline(pass_, b.additive ? additive_ : blended_);
+        bindPipeline(b.additive ? additive_ : blended_);
         SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
         SDL_PushGPUFragmentUniformData(cmd_, 0, &fu, sizeof(fu));
         int t = (b.texture >= 0 && b.texture < int(textures_.size())) ? b.texture : white_;
@@ -515,8 +528,7 @@ void Renderer::endFrame() {
         SDL_PushGPUVertexUniformData(cmd_, 0, &u, sizeof(u));
         FSUniforms fu{{0, 0, 0, 0}, {0, 1, 0.f, 1.f}};
         SDL_PushGPUFragmentUniformData(cmd_, 0, &fu, sizeof(fu));
-        SDL_BindGPUGraphicsPipeline(pass_, overlayPipe_);
-        SDL_GPUGraphicsPipeline* bound = overlayPipe_;
+        bindPipeline(overlayPipe_);
         SDL_GPUBufferBinding vb{overlayVB_, 0};
         SDL_BindGPUVertexBuffers(pass_, 0, &vb, 1);
         if (overlayBatches_.empty()) {
@@ -529,7 +541,7 @@ void Renderer::endFrame() {
             int t = b.texture < 0 ? font_ : b.texture;
             if (t >= int(textures_.size()) || !textures_[size_t(t)]) t = white_;
             SDL_GPUGraphicsPipeline* pipe = b.multiply && overlayMul_ ? overlayMul_ : b.additive && overlayAdd_ ? overlayAdd_ : overlayPipe_;
-            if (pipe != bound) SDL_BindGPUGraphicsPipeline(pass_, pipe), bound = pipe;
+            bindPipeline(pipe);
             SDL_GPUTextureSamplerBinding tsb{textures_[size_t(t)], sampler_};
             SDL_BindGPUFragmentSamplers(pass_, 0, &tsb, 1);
             SDL_DrawGPUPrimitives(pass_, b.count, 1, b.first, 0);

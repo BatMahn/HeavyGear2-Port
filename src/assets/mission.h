@@ -2,10 +2,12 @@
 #pragma once
 #include <array>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "../core/fs.h"
+#include "weapon.h"
 
 namespace hg2 {
 
@@ -80,6 +82,7 @@ struct Mission {
     float waterLevel = 0, waterTidal = 0, waterAnim = 0;
     int waterAlpha = 255;
     std::vector<std::string> scriptProjects, scriptLibraries, scriptFiles;
+    std::vector<std::optional<WeaponDef>> weaponDefs;  // ANN-local definitions, including empty slots
     std::vector<MissionDef> defs;
     std::vector<std::shared_ptr<Bytes>> extraDefData;  // definitions added after loading (shell gear choices)
     int addDef(const uint8_t* data, size_t size);       // copies the block; returns its def index

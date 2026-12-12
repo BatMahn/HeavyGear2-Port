@@ -3,6 +3,7 @@
 // Screens are composed from the LDL layout parts and drawn on the original artwork.
 #pragma once
 #include <atomic>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,9 +39,21 @@ private:
         bool used = true;
         bool custom = false;         // changed in the shell (otherwise training keeps the mission's own gear)
         bool refit = false;          // weapons changed in the gear lab: `weapons` replaces the variant's loadout
-        std::vector<std::pair<int, int>> weapons;  // hardpoint, weapon index
+        std::vector<VariantMount> weapons;  // includes empty editor rows
         bool restat = false;         // structure / perks / flaws changed in the gear lab: `rec` replaces the variant's
         VarRecord rec;
+
+        void selectVariant(int stockVariant) {
+            variant = stockVariant;
+            custom = true;
+            refit = false;
+            weapons.clear();
+            restat = false;
+        }
+    };
+    struct SavedLoadout {
+        std::string variant, refit, restat;
+        std::vector<std::string> squad;
     };
     struct Save {
         std::string mission;
@@ -48,6 +61,7 @@ private:
         std::string date;
         std::vector<std::string> lost;
         std::string resume;
+        std::optional<SavedLoadout> loadout;
     };
     struct CampaignPilot {
         std::string name, chassis, variant = "Standard", mission = "S2J";
@@ -67,9 +81,11 @@ private:
     void mainMenu();
     void singleMenu();
     void options();
+    void applyShellVolumes();
     void soundOptions();
     void graphicsOptions();
     void controls();
+    void discardOptionEdits();
     void openBindingProfile(bool save);
     void credits();
     void pilots();
@@ -78,15 +94,18 @@ private:
     void missionList();
     void briefing();
     void squad();
+    Slot& selectedGearSlot();
     void gear();
     void debrief();
     void instantAction();
     void multiplayer();
     // flow
-    bool openMission(const std::string& id);   // loads msn_ and the default squad
-    void defaultSquad();
+    bool openMission(const std::string& id, const Save* save = nullptr);
+    Slot defaultSquadSlot(const std::string& name) const;
+    void defaultSquad(bool fillVacancies);
     void launch();
-    std::vector<std::pair<int, int>> loadoutFor(const Slot& s) const;
+    std::vector<VariantMount> stockLoadout(const Slot& s) const;
+    std::vector<VariantMount> editableLoadout(const Slot& s) const;
     std::vector<int> weaponsForHardpoint(int slot);  // weapons stock variants mount on that hardpoint
     std::map<int, std::vector<int>> hardpointWeapons_;
     std::vector<int> refitChoices_;
@@ -116,6 +135,7 @@ private:
     // pull-down list (popup drawn over everything); returns the picked index or -1
     int dropdown(const std::string& path, const std::vector<std::string>& items, int sel, const std::string& id);
     void drawPopup();
+    void drawAmmoEditor();
     bool slider(const UiRect& r, float& value);  // 0..1 horizontal scroller (HORIZSCROLLBAR art)
     // persistence
     void loadRoster();
@@ -144,10 +164,13 @@ private:
     MsnInfo msn_;
     Slot user_;
     std::vector<Slot> squad_;        // chosen squad mates
+    std::vector<Slot> squadDraft_;   // staged changes on the Squad Detail screen
     std::vector<MissionListEntry> missions_;
     int listSel_ = 0, listScroll_ = 0, briefScroll_ = 0, bioScroll_ = 0;
+    bool briefingFromSave_ = false;
     std::string bioPilot_;
     int gearSlot_ = 0;               // gear screen: 0 = user, 1.. squad, 100+ instant-action enemies
+    Slot gearDraft_;                 // Gear Lab changes take effect on Accept
     int gearNotesScroll_ = 0;
     // instant action
     std::vector<Slot> iaSquad_, iaEnemies_;
@@ -157,8 +180,21 @@ private:
     MissionResult result_;
     bool haveResult_ = false;
     // popup list state
-    struct Popup { std::string id; UiRect anchor; std::vector<std::string> items; int sel = -1, scroll = 0; bool open = false; int picked = -1; };
+    struct Popup {
+        std::string id;
+        UiRect anchor;
+        std::vector<std::string> items;
+        int sel = -1, scroll = 0, picked = -1;
+        bool open = false, scrolling = false;
+        std::optional<float> scrollDragOffset;
+    };
     Popup popup_;
+    struct AmmoEditor {
+        size_t row;
+        int initial, rounds, maximum;
+        std::optional<float> dragOffset;
+    };
+    std::optional<AmmoEditor> ammoEditor_;
     std::string dragging_;
     // controls screen (bindings_config_window): category, selected command row, list scroll, the bindings on entry
     // (Undo / Main Menu), waiting for the key to bind
@@ -171,12 +207,13 @@ private:
     };
     std::shared_ptr<BindingDialog> bindDialog_;
     Bindings bindSaved_;
+    Settings optionsBefore_;
     bool invertSaved_ = false;
     bool captureBinding(const SDL_Event& ev);
     int creditScroll_ = 0;
     float creditT_ = 0;
     Uint64 lastTick_ = 0;
-    bool humOn_ = false;
+    std::optional<int> shellHum_;   // existing menu loop, or -1 if it could not be started
     struct Playback {
         std::unique_ptr<Movie> m;
         Image img;

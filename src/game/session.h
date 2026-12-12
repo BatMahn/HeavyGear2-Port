@@ -13,12 +13,13 @@ class NetGame;
 
 struct GearChoice {
     int chassis = -1;                              // MstrGear.bin entry (-1: the mission's own gear)
-    std::vector<std::pair<int, int>> weapons;      // (hardpoint, MstrWpns.bin index); empty: the chassis default
+    std::vector<std::pair<int, int>> weapons;      // (hardpoint, MstrWpns.bin index)
     int armor = 0, fireControl = 0;                // the variant's stats (armor 0: the chassis' own)
     bool hasSystems = false;                       // the variant's sensors, manoeuvre, perks and flaws follow
     int sensors = 0, maneuver = 0;
     uint32_t perks = 0, flaws = 0;
     std::vector<int> startingAmmo;                  // one per weapon, -1 uses its master definition
+    bool hasLoadout = false;                        // an explicit refit can remove all weapons
 };
 struct SquadMate {
     std::string name;

@@ -94,6 +94,7 @@ public:
 
     // Event slots 0..63 (signals, timers, states). Mirrors FUN_100c6bc0.
     void signal(int id);
+    bool handlesEvent(int id) const { return id >= 0 && id < 64 && events_[id].present; }
     void enableState(int id, bool on);
     void markBreak(int id) {  // AutoBreak: slot fires when the unit's autopilot is interrupted (flag 8)
         if (id >= 0 && id < 64 && events_[id].present) events_[id].flags |= 8;

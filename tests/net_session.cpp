@@ -83,11 +83,16 @@ int main() {
     require(link.hostPort != 0, "Could not bind test host");
     host.arena = "D01";
     require(discovery.start(link.hostPort, false), "Could not start LAN browser");
-    require(link.open(guest, gear, "Guest", 49100), "Could not open packet relay");
+    NetGear stripped = gear;
+    stripped.hasLoadout = true;
+    require(link.open(guest, stripped, "Guest", 49100), "Could not open packet relay");
     disconnectedLink.hostPort = link.hostPort;
     disconnectedLink.degrade = false;
     require(disconnectedLink.open(disconnectedGuest, gear, "Disconnects", 49200), "Could not open second packet relay");
-    require(observer.join("127.0.0.1:" + std::to_string(link.hostPort), "Observer", gear), "Could not open observer");
+    NetGear stocked = gear;
+    stocked.weapons = {{1, 27}, {2, 45}, {2, 61}};
+    stocked.startingAmmo = {451, 0, -1};
+    require(observer.join("127.0.0.1:" + std::to_string(link.hostPort), "Observer", stocked), "Could not open observer");
 
     auto wait = [&](auto condition, Uint64 timeoutMs, const char* failure) {
         const Uint64 begin = SDL_GetTicks();
@@ -119,6 +124,15 @@ int main() {
     for (const NetGear* received : {&guest.player(0)->gear, &host.player(guestId)->gear}) {
         require(received->hasSystems && received->sensors == 2 && received->maneuver == 3 &&
                 received->perks == 0x12 && received->flaws == 0x24, "Customized gear systems did not reach both pilots");
+    }
+    for (const NetGame* peer : {&host, &guest, &observer}) {
+        require(peer->player(guestId) && peer->player(guestId)->gear.hasLoadout &&
+                peer->player(guestId)->gear.weapons.empty(), "Explicit empty refit did not reach every pilot");
+        require(peer->player(0) && !peer->player(0)->gear.hasLoadout,
+                "Legacy gear without a weapon list was marked as an empty refit");
+        const auto* inventory = peer->player(observer.myId());
+        require(inventory && inventory->gear.weapons == stocked.weapons && inventory->gear.startingAmmo == stocked.startingAmmo,
+                "Starting ammunition did not stay aligned with the mounts across the lobby and launch");
     }
     std::puts("Match start recovered after losing WELCOME and three START packets");
 

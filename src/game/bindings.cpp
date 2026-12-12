@@ -163,6 +163,17 @@ void Joysticks::open(SDL_JoystickID id) {
             device.identity += hex[*p >> 4];
             device.identity += hex[*p & 15];
         }
+        device.bindingIdentity = device.identity;
+    } else {
+        // A GUID identifies the model. Give identical serial-less devices separate binding slots.
+        std::string candidate;
+        int instance = 0;
+        do {
+            candidate = device.identity + '#' + std::to_string(instance++);
+        } while (std::any_of(devices_.begin(), devices_.end(), [&](const auto& entry) {
+            return entry.second.bindingIdentity == candidate;
+        }));
+        device.bindingIdentity = std::move(candidate);
     }
     for (int i = 0, n = SDL_GetNumJoystickAxes(handle); i < n; ++i)
         device.axes.push_back(SDL_GetJoystickAxis(handle, i));
@@ -175,7 +186,7 @@ void Joysticks::open(SDL_JoystickID id) {
 }
 
 bool Joysticks::matches(const Device& device, const std::string& identity) {
-    if (identity.empty() || identity == device.identity) return true;
+    if (identity.empty() || identity == device.bindingIdentity || identity == device.identity) return true;
     if (identity.rfind("slot:", 0) != 0) return false;
     int slot = -1;
     const auto read = std::from_chars(identity.data() + 5, identity.data() + identity.size(), slot);
@@ -226,7 +237,7 @@ bool Joysticks::capture(const SDL_Event& ev, bool wholeAxis, Binding& out) const
     } else {
         return false;
     }
-    out.device = it->second.identity;
+    out.device = it->second.bindingIdentity;
     return true;
 }
 
@@ -416,6 +427,7 @@ bool Bindings::importProfile(const std::string& text) {
     Bindings imported;
     imported.beginLoad();
     bool valid = false;
+    std::map<std::pair<std::string, int>, size_t> nextHatDirection;
     std::istringstream stream(text);
     std::string line;
     while (std::getline(stream, line)) {
@@ -447,7 +459,19 @@ bool Bindings::importProfile(const std::string& text) {
             if (slot.empty() || slot.find_first_not_of("0123456789") != std::string::npos) continue;
             device = "slot:" + slot;
             const std::string input = control.substr(space + 1);
-            if (input.size() >= 7 && iequals(input.substr(0, 7), "Button ")) {
+            int hat = -1;
+            if (iequals(input, "Hat Switch")) hat = 0;
+            else if (input.size() > 4 && iequals(input.substr(0, 4), "POV ")) {
+                const auto index = std::from_chars(input.data() + 4, input.data() + input.size(), hat);
+                if (index.ec != std::errc{} || index.ptr != input.data() + input.size() || hat < 0 || hat > 255) continue;
+            }
+            if (hat >= 0) {
+                // Disc profiles write four rows per hat, even when a direction has no command.
+                size_t& direction = nextHatDirection[{device, hat}];
+                if (direction >= 4) continue;
+                control = controlName(Binding::JoystickHat, hat, kHatDirections[direction++].mask);
+                reverse = false;
+            } else if (input.size() >= 7 && iequals(input.substr(0, 7), "Button ")) {
                 control = "Joystick Button " + input.substr(7);
             } else {
                 int axis = -1;
@@ -497,7 +521,12 @@ bool Bindings::conflicts(const Binding& b) const {
 
 bool Bindings::sameControl(const Binding& a, const Binding& b) {
     if (a.kind != b.kind || a.code != b.code) return false;
-    if (!a.device.empty() && !b.device.empty() && a.device != b.device) return false;
+    if (!a.device.empty() && !b.device.empty() && a.device != b.device) {
+        const std::string& model = a.device.size() < b.device.size() ? a.device : b.device;
+        const std::string& instance = a.device.size() < b.device.size() ? b.device : a.device;
+        if (instance.size() <= model.size() || instance[model.size()] != '#' || instance.compare(0, model.size(), model) != 0)
+            return false;
+    }
     if (a.kind == Binding::JoystickAxis) {
         const int dirA = a.reverse ? -a.direction : a.direction;
         const int dirB = b.reverse ? -b.direction : b.direction;

@@ -79,7 +79,10 @@ public:
     // in pairs that hold the player, DAT_101fcf48). endInBox: only objects whose box holds a or b (the part segments
     // of FUN_100a63d0's second loop, FUN_100a6330).
     struct SegmentHit { int object = -1; float t = 2.f; Vec3 n; };
-    bool segment(const Vec3& a, const Vec3& b, int ignoreObject, int units, SegmentHit& hit, bool endInBox = false) const;
+    struct ProbeBounds { Vec3 lo, hi; };
+    bool bodyProbeBounds(int object, const Mat4& rotation, const Vec3& pos, const Vec3& advance, ProbeBounds& out) const;
+    bool segment(const Vec3& a, const Vec3& b, int ignoreObject, int units, SegmentHit& hit, bool endInBox = false,
+                 const ProbeBounds* body = nullptr) const;
     // The pathfinder's object test at a node (FUN_100c2210 -> FUN_100c20e0): a static object's box blocks p when it
     // reaches within r of p on x and z and spans p.y .. p.y + 2r in height. Only the objects listed on p's 32 m
     // terrain tile count; units are never obstacles (their [4] bit 0x10000 is clear).
@@ -170,13 +173,23 @@ private:
     Rigged* rigged(const std::string& name);
     const std::vector<AnimSet>* animSets(const std::string& ecyName);
     struct Instance;
+    struct StaticCollider {
+        struct Part {
+            CollMesh mesh;
+            Mat4 transform;
+        };
+        CollMesh mesh;
+        std::vector<Part> parts;
+    };
     // Walks a rigged instance's frames at its current pose: f(frame index, frame, world matrix, hidden branch).
     bool objectBox(int object, Vec3& lo, Vec3& hi) const;  // world box of the posed model
     void walkPose(const Instance& i, const std::function<void(int, const Frame&, const Mat4&, bool)>& f) const;
     void buildTerrain();
     // the pose of a rigged instance's frames, cached until the instance changes (collision queries)
     void posed(const Instance& i) const;
-    bool segmentInstance(const Instance& i, const Vec3& a, const Vec3& b, SegmentHit& hit, int object) const;
+    void hullProbeSphere(Instance& i) const;
+    bool segmentInstance(const Instance& i, const Vec3& a, const Vec3& b, SegmentHit& hit, int object,
+                         const ProbeBounds* body = nullptr) const;
     void instanceBox(const Instance& i, Vec3& lo, Vec3& hi) const;
     void gridInsert(int instance);
     void addBridge(int instance, const std::string& model);
@@ -195,7 +208,7 @@ private:
     GpuMesh* sky_ = nullptr;
     std::unordered_map<std::string, int> textures_;
     std::unordered_map<std::string, GpuMesh*> models_;
-    std::unordered_map<std::string, std::unique_ptr<CollMesh>> coll_;  // model-space collision polygons per model
+    std::unordered_map<std::string, std::unique_ptr<StaticCollider>> coll_;  // collision polygons per static model
     // static colliders by 32 m terrain tile (the original's per-tile proxy lists, FUN_100a2490), 128 x 128
     std::vector<std::vector<int>> grid_;
     std::vector<int> movers_;   // colliders placed again at run time (setObjectPose on a static model) and rigged ones
@@ -218,6 +231,9 @@ private:
         int object = -1;       // mission object index
         float frame = -1;      // animation key time override (< 0: loop on scene time)
         const CollMesh* coll = nullptr;  // static collision polygons (nullptr: none - rigged, NoColl, markers)
+        const std::vector<StaticCollider::Part>* hullParts = nullptr;
+        Vec3 hullCentre;
+        float hullRadius = 0.f;  // the unit's sphere in its opening pose, used for space probe pairs
         bool collides = false; // in the collision world (object [5] bit 0x40000; rigged models use their parts)
         bool unit = false;     // a unit class: collides with other units only in pairs with the player
         bool mover = false;    // a static model placed again at run time: kept out of the tile grid

@@ -363,8 +363,22 @@ bool loadMission(const Bytes& data, Mission& m, std::string* err) {
     }
     for (int i = 0; i < 6; i++) r.u32();
     r.str();
-    uint32_t n1 = r.u32();
-    for (uint32_t i = 0; i < n1 && r.ok(4); i++) r.skip(r.u32());
+    const uint32_t weaponCount = r.u32();
+    for (uint32_t i = 0; i < weaponCount; ++i) {
+        if (!r.ok(4)) {
+            if (err) *err = "truncated mission weapon table";
+            return false;
+        }
+        const uint32_t size = r.u32();
+        if (!r.ok(size)) {
+            if (err) *err = "truncated mission weapon definition";
+            return false;
+        }
+        WeaponDef weapon;
+        if (parseWeaponDef(r.p, size, weapon)) m.weaponDefs.emplace_back(std::move(weapon));
+        else m.weaponDefs.emplace_back();
+        r.skip(size);
+    }
     uint32_t n2 = r.u32();
     for (uint32_t i = 0; i < n2 && r.ok(4); i++) {
         uint32_t sz = r.u32();

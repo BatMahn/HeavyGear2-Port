@@ -21,6 +21,7 @@ constexpr int kTrigStop = 1, kTrigWalk = 2, kTrigRun = 3, kTrigWheels = 4, kTrig
               kTrigJump = 8, kTrigJets = 9, kCrippleTrig = 15;
 constexpr float kGravity = 20.f;  // DAT_10163ae8: the gravity force (FUN_1003d1f0, vtable +0x274)
 constexpr float kKmh = 0.278f;    // DAT_10143408: Movement points are 6 km/h each
+constexpr float kSpaceSpeed = 20.f;  // DAT_10140c80: FUN_1003b850 limits the full velocity vector
 }  // namespace
 
 bool Player::init(const FileSystem& fs, Scene& scene) {
@@ -62,10 +63,11 @@ bool Player::initObject(const FileSystem& fs, Scene& scene, int index) {
         SDL_Log("player gear: %s movement %d/%d (vmax %.1f / skates %.1f) walk %.1f, %zu animation states (kneel %d prone %d jump %d skates %d)",
                 def_.geometry.empty() ? "?" : def_.geometry[0].c_str(), def_.movement1, def_.movement2, vmaxWalk_, vmaxSkate_,
                 walkLimit_, ecy_.states.size(), sKneel_, sProne_, sJump_, sSkate_);
-    // Frames can start on elevated collision geometry, such as S22's rooftop patrol.
-    if (scene.hasTerrain()) {
+    // A static turret uses its mount's authored position for both rendering and AI.
+    if (scene.hasTerrain() && o.type != 0x4b) {
         const float ground = scene.groundHeight(pos_.x, pos_.z);
-        pos_.y = o.type == 0x53 ? std::max(pos_.y, ground) : ground;
+        // Infantry on training platforms and Frames on rooftops must reach support from above.
+        pos_.y = (o.type == 0x50 || o.type == 0x53) ? std::max(pos_.y, ground) : ground;
     }
     setupChassis(o.type);
     return true;
@@ -114,6 +116,7 @@ bool Player::fire(int trigger) {
         // at its event's phase (stand -> walk: 0.3); one-shots start at the beginning
         if (loop_ && !fromCycle && t.kind == 1 && !t.events.empty()) phase = t.events[0].b;
         frame_ = loop_ ? phase * float(std::max(1, scene_->animCycle(object_, set_))) : 0.f;
+        if (space && (state_ == sJump_ || state_ == sJet_)) bootRelease_ = 2.f;  // FUN_10063a10
         // FUN_10064d20: entering the jump states starts the thrust, 0.45 s x 0.5 for Jump (+0x1068 x
         // DAT_101433e8), the whole 0.45 s for Jump Jets
         if (state_ == sJumpAir_ && sJumpAir_ >= 0) thrust_ = 0.45f * 0.5f;
@@ -154,6 +157,7 @@ void Player::revive(const Vec3& spawn) {
     teleport(spawn);
     crippled_ = crippleWant_ = false, impact_ = 0;
     dead_ = false, speed_ = 0, strafe_ = 0, yawRate_ = 0, thrust_ = 0, skateReq_ = false;
+    bootRelease_ = 0;
     pitch_ = roll_ = pitchRate_ = rollRate_ = 0;
     twist = legs_ = 0;
     reactSet_ = -1;
@@ -210,19 +214,39 @@ bool Player::movingState() const {
 
 void Player::update(float dt, const PlayerInput& in) {
     if (object_ < 0) return;
-    if (dead_) {  // play the fall once and stay down
-        int len = std::max(1, scene_->animLength(object_, set_));
-        frame_ = std::min(frame_ + rate_ * dt, float(len - 1));
-        if (scene_->hasTerrain()) pos_.y = scene_->groundHeight(pos_.x, pos_.z);
-        scene_->setObjectPose(object_, pos_, yaw_, set_, frame_, pitch_, roll_);  // a wreck keeps its tilt
-        scene_->setObjectTwist(object_, 0);
-        return;
-    }
     // FUN_10074150 translates riders with the elevator. Apply its movement since our last contact probe.
     if (elevator_ >= 0) {
         Vec3 now;
         if (!scene_->objectHidden(elevator_) && scene_->objectPosition(elevator_, now)) pos_ += now - elevatorPosition_;
         elevator_ = -1;
+    }
+    if (dead_) {  // play the fall once and stay down
+        int len = std::max(1, scene_->animLength(object_, set_));
+        frame_ = std::min(frame_ + rate_ * dt, float(len - 1));
+        if (scene_->hasTerrain() && !space) {
+            if (chassis_ == kBiped) {
+                // The dying gear still runs its support and ground physics (FUN_100668b0 and FUN_1003cc30).
+                const Support floor = support();
+                const float ground = floor.p.y;
+                supportN_ = floor.n;
+                vy_ -= kGravity * dt;
+                pos_.y += vy_ * dt;
+                if (pos_.y <= ground) {
+                    pos_.y = ground;
+                    vy_ = std::max(0.f, vy_);
+                    air_ = false;
+                    if (floor.object >= 0 && scene_->mission().objects[size_t(floor.object)].type == 0x60 &&
+                        scene_->objectPosition(floor.object, elevatorPosition_)) elevator_ = floor.object;
+                } else if (pos_.y - ground > (pilot ? 0.5f : 2.f)) {
+                    air_ = true;
+                }
+            } else {
+                pos_.y = scene_->groundHeight(pos_.x, pos_.z);
+            }
+        }
+        scene_->setObjectPose(object_, pos_, yaw_, set_, frame_, pitch_, roll_);  // a wreck keeps its tilt
+        scene_->setObjectTwist(object_, 0);
+        return;
     }
     const bool ecy = canWalk();
     float thr = lockForward_ ? 0.f : in.throttle, str = lockForward_ ? 0.f : in.strafe;
@@ -334,8 +358,19 @@ void Player::update(float dt, const PlayerInput& in) {
     // Maneuverability as criticals have left it, held to +-1 (FUN_1005f1c0)
     const float mNow = maneuverNow == 0x7fff ? m : float(maneuverNow);
     float turnCmd = std::clamp(in.turn * (0.6f + 0.05f * mNow), -1.f, 1.f);
-    // models face -Z; world = local * rotY(yaw). With the left-handed view, screen right is (-cos, 0, sin).
+    const bool biped = chassis_ == kBiped;
+    const bool spaceBiped = space && biped;
+    const bool attached = spaceBiped && !air_;
+    // Models face -Z. On the ground in space, drive and steering follow the hull rather than world Y.
     Vec3 fwd(-std::sin(yaw_), 0, -std::cos(yaw_)), right(-std::cos(yaw_), 0, std::sin(yaw_));
+    Vec3 bodyUp(0, 1, 0);
+    if (attached) {
+        const Mat4 rotation = bodyRotation();
+        fwd = rotation.transformDir(Vec3(0, 0, -1));
+        right = rotation.transformDir(Vec3(-1, 0, 0));
+        bodyUp = rotation.transformDir(Vec3(0, 1, 0));
+    }
+    const Vec3 previousVelocity = spaceBiped ? fwd * speed_ + right * strafe_ + bodyUp * vy_ : Vec3();
     // sidestep (FUN_1003a9c0, run each physics step before the forces): Side Step Left / Right (FUN_10063a10, only in
     // the stand / walk / run states, on the ground) swing the leg angle at 300 deg/s (5.235987) to +-90 deg; left with
     // the throttle at or above 0 (right in reverse) turns the root left. Released, it comes back at the same rate and
@@ -366,12 +401,20 @@ void Player::update(float dt, const PlayerInput& in) {
         yawRate_ += a * sdt;
         if (dt > 0 && std::fabs(legs_ - legsPrev_) > 1e-5f) yawRate_ = (legs_ - legsPrev_) / dt;
         else if (legMode) yawRate_ = 0;
-        yaw_ += yawRate_ * dt;
+        if (attached) setBodyRotation(Mat4::rotY(yawRate_ * dt) * bodyRotation());
+        else yaw_ += yawRate_ * dt;
     }
+    if (spaceBiped) {
+        const Mat4 movement = attached ? bodyRotation() : Mat4::rotY(yaw_);
+        fwd = movement.transformDir(Vec3(0, 0, -1));
+        right = movement.transformDir(Vec3(-1, 0, 0));
+        speed_ = dot(previousVelocity, fwd);
+        strafe_ = dot(previousVelocity, right);
+    }
+    bootRelease_ = std::max(0.f, bootRelease_ - std::min(dt, 0.1f));
     float targetStrafe = 0;  // slides only: the sidestep turns the root instead
     if (!air_) drive(dt, thr, targetStrafe, std::fabs(turnCmd) > 1e-5f, ecy, fwd, right);
-    applyContacts(dt, fwd, right);
-    const bool biped = chassis_ == kBiped;
+    applyContacts(dt, fwd, right, bodyUp);
     if (space && air_ && pilot) {
         // FUN_1003c480 (space physics only, with no contact and off the ground): thrusters, (3 + 0.25 Maneuver)
         // (+0x1028) x the command (+0x1030 / +0x1040, FUN_10063a10 while airborne in space): Throttle Increase /
@@ -381,17 +424,18 @@ void Player::update(float dt, const PlayerInput& in) {
         const float k = (3.f + 0.25f * m) * sdt;
         const float side = in.strafe > 0.5f ? 2.f : in.strafe < -0.5f ? -2.f : 0.f;
         Vec3 velocity = fwd * speed_ + right * strafe_ + Vec3(0, vy_, 0);
+        const bool freeFlight = !spaceBiped || bootRelease_ > 0 || support(velocity * sdt).object < 0;
         if (biped) {
             // Forward and reverse pitch the gear in free flight. FUN_1003c270 uses 0.2 times the turn gain
             // for pitch and roll, with angular damping applied by FUN_1003d390.
             const float tiltGain = 0.2f * (25.f + 2.f * m);
-            pitchRate_ += (-tiltGain * thr - 5.f * pitchRate_) * sdt;
-            rollRate_ += (tiltGain * in.roll - 5.f * rollRate_) * sdt;
+            pitchRate_ += ((freeFlight ? -tiltGain * thr : 0.f) - 5.f * pitchRate_) * sdt;
+            rollRate_ += ((freeFlight ? tiltGain * in.roll : 0.f) - 5.f * rollRate_) * sdt;
             pitch_ = std::remainder(pitch_ + pitchRate_ * sdt, 360.f * kDeg);
             roll_ = std::remainder(roll_ + rollRate_ * sdt, 360.f * kDeg);
         }
         // Thrust is body-relative. Turning the gear does not rotate its existing world velocity.
-        velocity += bodyRotation().transformDir(Vec3(-side, 0, -in.thrust)) * k;
+        if (freeFlight) velocity += bodyRotation().transformDir(Vec3(-side, 0, -in.thrust)) * k;
         fwd = Vec3(-std::sin(yaw_), 0, -std::cos(yaw_));
         right = Vec3(-std::cos(yaw_), 0, std::sin(yaw_));
         speed_ = dot(velocity, fwd), strafe_ = dot(velocity, right), vy_ = velocity.y;
@@ -400,11 +444,17 @@ void Player::update(float dt, const PlayerInput& in) {
     if (thrust_ > 0) {
         const float t = std::min(dt, 0.1f);
         thrust_ -= t;
-        vy_ += 3.5f * kGravity * t;
-        speed_ += 0.7f * kGravity * t;
+        if (spaceBiped) {
+            const Vec3 lift = bodyRotation().transformDir(Vec3(0, 3.5f, -0.7f)) * (kGravity * t);
+            speed_ += dot(lift, fwd);
+            strafe_ += dot(lift, right);
+            vy_ += dot(lift, bodyUp);
+        } else {
+            vy_ += 3.5f * kGravity * t;
+            speed_ += 0.7f * kGravity * t;
+        }
         // The contact check below releases the gear once it has lifted off. Drive still acts during takeoff.
     }
-
     // animation: advance the set, and on the ground let a locomotion cycle's root motion carry the body
     if (!ecy) {  // no state machine: plain stand / walk / run sets
         int want = std::fabs(speed_) < 0.3f ? 0 : (speed_ > walkLimit_ ? 2 : 1);
@@ -434,69 +484,20 @@ void Player::update(float dt, const PlayerInput& in) {
         else frame_ = std::min(frame_ + rate_ * dt, float(len - 1));
     }
 
-    // horizontal motion: root motion for a walking cycle (scaled to the forward share when sidestepping), velocity
-    // otherwise; sideways velocity (sidestep, slides) always
-    if (cycle && !air_ && travelShare > 0 && shown == set_) {
-        Vec3 w = Mat4::rotY(yaw_).transformDir(travel);
-        pos_ += Vec3(w.x, 0, w.z) * travelShare + right * (strafe_ * dt);
+    const bool stride = cycle && !air_ && travelShare > 0 && shown == set_;
+    if (spaceBiped) {
+        spaceStep(dt, fwd, right, bodyUp, travel, stride ? travelShare : 0.f);
     } else {
-        pos_ += fwd * (speed_ * dt) + right * (strafe_ * dt);
-    }
-    pos_.x = std::max(1.f, std::min(4095.f, pos_.x));
-    pos_.z = std::max(1.f, std::min(4095.f, pos_.z));
-    // vertical (FUN_1003cc30): the ground is the support the downward probes find (terrain or an object's top);
-    // gravity acts all the time and the contact stops the fall. The body counts as grounded until it is more than
-    // 2 m above the ground (the player's gear: 0.5 m).
-    int supportingObject = -1;
-    float ground = biped ? support(supportN_, supportingObject) : 0.f;
-    const float radius = this->radius();
-    // FUN_1003b850 in space: the hull only pulls along its normal when the gear is within 1.1 m of it.
-    // The vehicle chassis handle their suspension in chassisStep.
-    if (biped && !space) vy_ -= kGravity * dt;
-    if (biped && space && thrust_ <= 0 && pos_.y - ground <= 1.1f) {
-        const Vec3 pull = supportN_ * (-kGravity * dt);
-        vy_ += pull.y;
-        speed_ += dot(pull, fwd);
-        strafe_ += dot(pull, right);
-    }
-    // FUN_10057e90 (vtable +0x278): drag on the whole velocity, 0.5 v^2 x 20 (+0xff8), x 400 d / r while the body's
-    // origin is d under the water (d at most r, the bounding radius +0x98); never more than stops the body this step.
-    // Forces are divided by the mass 100 r^3 (+0xd98, FUN_10035460), so out of the water it is negligible and
-    // wading / swimming is slowed in proportion to the depth.
-    {
-        float v2 = speed_ * speed_ + strafe_ * strafe_ + vy_ * vy_, v = std::sqrt(v2), sdt = std::min(dt, 0.1f);
-        if (v > 1e-5f && sdt > 0) {
-            float k = 0.5f * v2 * 20.f;
-            if (scene_->mission().hasWater) {
-                float d = std::min(scene_->waterLevel() - pos_.y, radius);
-                if (d > 0) k *= 400.f * d / radius;
-            }
-            float a = std::min(k / (massK_ * radius * radius * radius), v / sdt);
-            float f = 1.f - a * sdt / v;
-            speed_ *= f, strafe_ *= f, vy_ *= f;
+        // Walking cycles supply ground travel. Slides and vehicles move with their velocity.
+        if (stride) {
+            const Vec3 w = Mat4::rotY(yaw_).transformDir(travel);
+            pos_ += Vec3(w.x, 0, w.z) * travelShare + right * (strafe_ * dt);
+        } else {
+            pos_ += fwd * (speed_ * dt) + right * (strafe_ * dt);
         }
-    }
-    if (!biped) {
-        chassisStep(dt);
-    } else {
-        pos_.y += vy_ * dt;
-        if (pos_.y <= ground) {
-            bool landed = air_;
-            if (vy_ < 0) impact_ = std::max(impact_, -vy_);  // FUN_1003cc30: the hard-landing test (Combat::hardLanding)
-            pos_.y = ground, vy_ = std::max(0.f, vy_), air_ = false;
-            if (space) {
-                pitchRate_ = rollRate_ = 0.f;
-                pitch_ *= std::exp(-8.f * dt);
-                roll_ *= std::exp(-8.f * dt);
-            }
-            if (landed) {
-                footfall();  // landing: the surface's footstep sound and dust (FUN_10067570)
-            }
-            if (supportingObject >= 0 && scene_->mission().objects[size_t(supportingObject)].type == 0x60 &&
-                scene_->objectPosition(supportingObject, elevatorPosition_)) elevator_ = supportingObject;
-        } else if (pos_.y - ground > (pilot ? 0.5f : 2.f)) {
-            air_ = true;  // walked off an edge
-        }
+        pos_.x = std::clamp(pos_.x, 1.f, 4095.f);
+        pos_.z = std::clamp(pos_.z, 1.f, 4095.f);
+        groundStep(dt);
     }
 
     scene_->setObjectPose(object_, pos_, yaw_, shown, frame_, pitch_, roll_);
@@ -522,7 +523,8 @@ void Player::update(float dt, const PlayerInput& in) {
         float r = scene_->objectRadius(object_);
         Vec3 c;
         if (r > 0 && scene_->objectCenter(object_, c)) {
-            boundC_ = Mat4::rotY(-yaw_).transformDir(c - pos_);
+            const Mat4 inverse = space ? Mat4::rotY(-yaw_) * Mat4::rotX(-pitch_) * Mat4::rotZ(-roll_) : Mat4::rotY(-yaw_);
+            boundC_ = inverse.transformDir(c - pos_);
             boundR_ = r;
         }
     }
@@ -557,7 +559,7 @@ void Player::drive(float dt, float throttle, float targetStrafe, bool turning, b
     // at most 20 a gear can't climb past ~30 deg (60 tan^2 = 20), and on faces steeper than 36.9 deg the slope beats
     // the 40 of traction and the gear slides until the ground levels out.
     float sF = 0, sR = 0;
-    if (ecy && pilot) {
+    if (ecy && pilot && (!space || chassis_ != kBiped)) {
         Vec3 n = supportN_;
         float ny = n.y < 1e-5f ? 1.f : n.y;
         float k = skating() ? std::min(5.f / (ny * ny), 9.f) : std::min(3.f / (ny * ny), 6.f);
@@ -609,25 +611,119 @@ int Player::unitFilter() const {
 
 // FUN_1003db20 on the probes of FUN_1003d640 (biped gear vtable +0x28c; X, Y, Z, T the rows of the gear's matrix
 // +0xdb8, r its bounding radius): segment 0 runs from T + 2Y down to T - 15Y, segments 1 / 2 from T +- 1.5X + 2Y down
-// to T +- 1.5X - rY. The support is the highest crossing above the terrain under the body's centre whose polygon
-// faces up (n . Y > 0.7, DAT_10140cf0); with none it is the terrain (FUN_10095940). Only polygons crossed from their
-// front count, so a probe starting inside or under a model's floor passes up through it.
-float Player::support(Vec3& normal, int& object) {
-    object = -1;
-    float best = scene_->hasTerrain() ? scene_->groundHeight(pos_.x, pos_.z) : -std::numeric_limits<float>::infinity();
-    normal = scene_->groundNormal(pos_.x, pos_.z);
+// to T +- 1.5X - rY. Take the highest crossing along Y whose polygon faces the feet (n . Y > 0.7, DAT_10140cf0).
+// The planetary fallback is the terrain under the body's centre (FUN_10095940). Only front faces count.
+Player::Support Player::support(const Vec3& advance) {
+    float best = !space && scene_->hasTerrain() ? scene_->groundHeight(pos_.x, pos_.z) : -std::numeric_limits<float>::infinity();
+    Support result{{pos_.x, best, pos_.z}, scene_->groundNormal(pos_.x, pos_.z)};
     const float r = radius();
-    Vec3 X = Mat4::rotY(yaw_).transformDir(Vec3(1, 0, 0)), Y(0, 1, 0);
+    const Mat4 rotation = space ? bodyRotation() : Mat4::rotY(yaw_);
+    Scene::ProbeBounds bounds;
+    const Scene::ProbeBounds* body = space && scene_->bodyProbeBounds(object_, rotation, pos_, advance, bounds) ? &bounds : nullptr;
+    const Vec3 X = rotation.transformDir(Vec3(1, 0, 0)), Y = rotation.transformDir(Vec3(0, 1, 0));
     const Vec3 from[3] = {pos_ + Y * 2.f, pos_ + X * 1.5f + Y * 2.f, pos_ - X * 1.5f + Y * 2.f};
     const Vec3 to[3] = {pos_ - Y * 15.f, pos_ + X * 1.5f - Y * r, pos_ - X * 1.5f - Y * r};
     const int units = unitFilter();
     for (int k = 0; k < 3; k++) {
         Scene::SegmentHit h;
-        if (!scene_->segment(from[k], to[k], object_, units, h)) continue;
-        float y = from[k].y + (to[k].y - from[k].y) * h.t;
-        if (y > best && h.n.y > 0.7f) best = y, normal = h.n, object = h.object;
+        if (!scene_->segment(from[k], to[k], object_, units, h, false, body)) continue;
+        const Vec3 point = from[k] + (to[k] - from[k]) * h.t;
+        const float y = dot(point, Y);
+        if (y > best && dot(h.n, Y) > 0.7f) {
+            best = y;
+            result = {point, h.n, h.object};
+        }
     }
-    return best;
+    return result;
+}
+
+void Player::groundStep(float dt) {
+    if (chassis_ == kBiped) vy_ -= kGravity * dt;
+    // FUN_10057e90: aerodynamic drag, amplified by water depth, cannot reverse the velocity in one step.
+    const float v2 = speed_ * speed_ + strafe_ * strafe_ + vy_ * vy_;
+    const float v = std::sqrt(v2);
+    const float sdt = std::min(dt, 0.1f);
+    if (v > 1e-5f && sdt > 0) {
+        const float r = radius();
+        float k = 0.5f * v2 * 20.f;
+        if (scene_->mission().hasWater) {
+            const float d = std::min(scene_->waterLevel() - pos_.y, r);
+            if (d > 0) k *= 400.f * d / r;
+        }
+        const float a = std::min(k / (massK_ * r * r * r), v / sdt);
+        const float f = 1.f - a * sdt / v;
+        speed_ *= f, strafe_ *= f, vy_ *= f;
+    }
+    if (chassis_ != kBiped) {
+        chassisStep(dt);
+        return;
+    }
+
+    // FUN_1003cc30: a gap of 0.5 m (2 m for AI) counts as airborne.
+    const Support floor = support();
+    supportN_ = floor.n;
+    pos_.y += vy_ * dt;
+    if (pos_.y <= floor.p.y) {
+        const bool landed = air_;
+        if (vy_ < 0) impact_ = std::max(impact_, -vy_);
+        pos_.y = floor.p.y, vy_ = std::max(0.f, vy_), air_ = false;
+        if (landed) footfall();
+        if (floor.object >= 0 && scene_->mission().objects[size_t(floor.object)].type == 0x60 &&
+            scene_->objectPosition(floor.object, elevatorPosition_)) elevator_ = floor.object;
+    } else if (pos_.y - floor.p.y > (pilot ? 0.5f : 2.f)) {
+        air_ = true;
+    }
+}
+
+void Player::spaceStep(float dt, const Vec3& fwd, const Vec3& right, const Vec3& up, const Vec3& travel, float travelShare) {
+    // FUN_1003b850 pulls along the hull normal. FUN_1003d2f0 aligns the body with that surface.
+    Vec3 velocity = fwd * speed_ + right * strafe_ + up * vy_;
+    const Support hull = support(velocity * std::min(dt, 0.1f));
+    const bool hasHull = hull.object >= 0;
+    if (hasHull && bootRelease_ == 0) velocity += hull.n * (-kGravity * dt);
+    const float speed = length(velocity);
+    if (speed > kSpaceSpeed) velocity = velocity * (kSpaceSpeed / speed);
+    if (travelShare > 0) {
+        pos_ += (right * -travel.x - fwd * travel.z) * travelShare;
+        pos_ += (velocity - fwd * dot(velocity, fwd)) * dt;
+    } else {
+        pos_ += velocity * dt;
+    }
+    pos_.x = std::clamp(pos_.x, 1.f, 4095.f);
+    pos_.z = std::clamp(pos_.z, 1.f, 4095.f);
+
+    // Recheck under the new feet before attaching, so stepping off a platform releases the gear.
+    const Support contact = hasHull ? support() : hull;
+    const bool landed = air_;
+    const float height = contact.object >= 0 ? dot(pos_ - contact.p, contact.n) : std::numeric_limits<float>::infinity();
+    air_ = landed ? height > 0.f : height > (pilot ? 0.5f : 2.f);
+    if (!air_) {
+        supportN_ = contact.n;
+        if (height <= 0.f) {
+            pos_ = pos_ - contact.n * height;
+            velocity = velocity - contact.n * std::min(0.f, dot(velocity, contact.n));
+        }
+        pitchRate_ = rollRate_ = 0.f;
+        const Mat4 orientation = bodyRotation();
+        const Vec3 oldUp = orientation.transformDir(Vec3(0, 1, 0));
+        const Vec3 back = orientation.transformDir(Vec3(0, 0, 1));
+        const float remaining = std::exp(-8.f * dt);
+        const Vec3 newUp = normalize(oldUp * remaining + contact.n * (1.f - remaining));
+        const Vec3 x = normalize(cross(newUp, back));
+        const Vec3 z = cross(x, newUp);
+        Mat4 aligned = Mat4::identity();
+        aligned.m[0][0] = x.x, aligned.m[0][1] = x.y, aligned.m[0][2] = x.z;
+        aligned.m[1][0] = newUp.x, aligned.m[1][1] = newUp.y, aligned.m[1][2] = newUp.z;
+        aligned.m[2][0] = z.x, aligned.m[2][1] = z.y, aligned.m[2][2] = z.z;
+        setBodyRotation(aligned);
+        if (landed) footfall();
+        if (scene_->mission().objects[size_t(contact.object)].type == 0x60 &&
+            scene_->objectPosition(contact.object, elevatorPosition_)) elevator_ = contact.object;
+    }
+    const Mat4 movement = air_ ? Mat4::rotY(yaw_) : bodyRotation();
+    speed_ = dot(velocity, movement.transformDir(Vec3(0, 0, -1)));
+    strafe_ = dot(velocity, movement.transformDir(Vec3(-1, 0, 0)));
+    vy_ = dot(velocity, movement.transformDir(Vec3(0, 1, 0)));
 }
 
 void Player::gatherContacts() {
@@ -636,7 +732,7 @@ void Player::gatherContacts() {
     if (r <= 0) return;
     const int units = unitFilter();
     const Mat4 R = bodyRotation();
-    Vec3 Y = chassis_ == kBiped ? Vec3(0, 1, 0) : R.transformDir(Vec3(0, 1, 0));
+    Vec3 Y = chassis_ == kBiped && !space ? Vec3(0, 1, 0) : R.transformDir(Vec3(0, 1, 0));
     Vec3 Z = R.transformDir(Vec3(0, 0, 1));  // models face -Z
     // The forward probe. Bipeds (FUN_1003d640 segment 3): from T + Y forward and up to T + (1.25r + 1)Y - 1.25r Z
     // (DAT_10140cd0 = 1.25). Hovertanks (FUN_1006a140 segment 1): to T + (1.25r + 1)Y - 2r Z. Jeeps, Mounts and
@@ -685,6 +781,19 @@ void Player::gatherContacts() {
 
 Mat4 Player::bodyRotation() const {
     return Mat4::rotZ(roll_) * Mat4::rotX(pitch_) * Mat4::rotY(yaw_);
+}
+
+void Player::setBodyRotation(const Mat4& rotation) {
+    const float horizontal = std::hypot(rotation.m[2][0], rotation.m[2][2]);
+    pitch_ = std::atan2(-rotation.m[2][1], horizontal);
+    if (horizontal > 1e-5f) {
+        yaw_ = std::atan2(rotation.m[2][0], rotation.m[2][2]);
+        roll_ = std::atan2(rotation.m[0][1], rotation.m[1][1]);
+    } else {
+        // At vertical pitch, yaw and roll share an axis. Keep the equivalent orientation with roll zero.
+        yaw_ = std::atan2(-rotation.m[0][2], rotation.m[0][0]);
+        roll_ = 0;
+    }
 }
 
 // Per-class setup (the class constructors / init functions):
@@ -875,22 +984,26 @@ void Player::chassisStep(float dt) {
 }
 
 // FUN_10058710: each contact pushes along its normal's horizontal part with spring x depth (the depth held to
-// 0.2 .. 0.5), damps the velocity with c (on the ground; at most 100 and at most what stops it within 0.75 of the
+// 0.2 .. 0.5), damps the velocity with c (at most 100 and at most what stops it within 0.75 of the
 // step), and takes away the part of the velocity that runs into the contact (when moving toward its point). The
 // pushes together are held to 200.
-void Player::applyContacts(float dt, const Vec3& fwd, const Vec3& right) {
+void Player::applyContacts(float dt, const Vec3& fwd, const Vec3& right, const Vec3& up) {
     if (contacts_.empty() || dt <= 0) return;
     dt = std::min(dt, 0.1f);
-    Vec3 v = fwd * speed_ + right * strafe_ + Vec3(0, vy_, 0);
+    Vec3 v = fwd * speed_ + right * strafe_ + up * vy_;
+    const bool spaceBiped = space && chassis_ == kBiped;
+    // The space integrator supplies body-space contacts to FUN_10058710. Its damping branch runs while airborne.
+    const Vec3 contactUp = spaceBiped ? bodyRotation().transformDir(Vec3(0, 1, 0)) : up;
+    const bool damp = spaceBiped ? air_ : !air_;
     Vec3 f;
     for (const Contact& c : contacts_) {
         float depth = std::clamp(c.depth, 0.2f, 0.5f);
-        f.x += c.k * depth * c.n.x, f.z += c.k * depth * c.n.z;
-        if (!air_) {
+        f += (c.n - contactUp * dot(c.n, contactUp)) * (c.k * depth);
+        if (damp) {
             Vec3 d = v * -c.c;
             float cap = std::min(100.f, length(v) * 0.75f / dt), dl = length(d);
             if (dl > cap && dl > 0) d = d * (cap / dl);
-            f.x += d.x, f.z += d.z;
+            f += d - contactUp * dot(d, contactUp);
         }
         float vn = dot(v, c.n);
         if (dot(c.p - pos_, v) > 0 && vn < 0) v = v - c.n * vn;
@@ -898,7 +1011,7 @@ void Player::applyContacts(float dt, const Vec3& fwd, const Vec3& right) {
     float fl = length(f);
     if (fl > 200.f) f = f * (200.f / fl);
     v = v + f * dt;
-    speed_ = dot(v, fwd), strafe_ = dot(v, right), vy_ = v.y;
+    speed_ = dot(v, fwd), strafe_ = dot(v, right), vy_ = dot(v, up);
     contacts_.clear();
 }
 
@@ -1005,15 +1118,16 @@ void Player::footfall(float side) {
     else if (s && (s->dustIndex == 0 || s->dustIndex == 1)) particles->spawn(s->dustIndex ? "FOOT_DUST1" : "FOOT_DUST0", pos_, radius, Vec3(0, 1, 0), 1.f, s->dustColor);
 }
 
-void Player::chaseCamera(Vec3& eye, Vec3& target, float pitch, float orbit, float zoom) const {
+Vec3 Player::chaseCamera(Vec3& eye, Vec3& target, float pitch, float orbit, float zoom) const {
     // FUN_1007c9f0: the view is (0, zoom x radius x sin pitch, zoom x radius x cos pitch) from the sphere centre (the
     // body's +z is behind it), turned by the orbit and then by the body's own frame; no smoothing
     float r = boundR_ > 0 ? boundR_ : 5.f;
-    float a = yaw_ + orbit;
-    Vec3 c = boundR_ > 0 ? Mat4::rotY(yaw_).transformDir(boundC_) : Vec3(0, 4.5f, 0);
-    target = pos_ + c;
+    const Mat4 rotation = space ? bodyRotation() : Mat4::rotY(yaw_);
+    target = pos_ + rotation.transformDir(boundR_ > 0 ? boundC_ : Vec3(0, 4.5f, 0));
     float d = zoom * r;
-    eye = target + Vec3(std::sin(a), 0, std::cos(a)) * (d * std::cos(pitch)) + Vec3(0, d * std::sin(pitch), 0);
+    const Vec3 offset(d * std::sin(orbit) * std::cos(pitch), d * std::sin(pitch), d * std::cos(orbit) * std::cos(pitch));
+    eye = target + rotation.transformDir(offset);
+    return rotation.transformDir(Vec3(0, 1, 0));
 }
 
 void Player::cockpitCamera(Vec3& eye, Vec3& target, float pitch, float orbit) const {

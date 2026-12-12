@@ -99,6 +99,7 @@ private:
     void buildPipelines();
     void releasePipelines();
     void ensureDepth(int w, int h);
+    void bindPipeline(SDL_GPUGraphicsPipeline* pipeline);
 
     SDL_Window* win_ = nullptr;
     SDL_GPUDevice* dev_ = nullptr;
@@ -135,6 +136,7 @@ private:
 
     SDL_GPUCommandBuffer* cmd_ = nullptr;
     SDL_GPURenderPass* pass_ = nullptr;
+    SDL_GPUGraphicsPipeline* boundPipeline_ = nullptr;
     FrameParams fp_;
 };
 

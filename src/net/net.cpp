@@ -33,6 +33,12 @@ constexpr uint8_t kCombatStatsCapability = 64;
 constexpr uint8_t kWireUseFrags = 254, kWireDraw = 255;
 constexpr size_t kRecentFireLimit = 8;
 constexpr uint64_t kRecentFireMs = 150;
+constexpr uint16_t kDefaultAmmo = 65535;
+
+bool hasStartingAmmo(const NetGear& gear) {
+    return !gear.weapons.empty() && gear.startingAmmo.size() == gear.weapons.size() &&
+           std::any_of(gear.startingAmmo.begin(), gear.startingAmmo.end(), [](int rounds) { return rounds >= 0 && rounds < kDefaultAmmo; });
+}
 
 #ifdef _WIN32
 struct WsaInit {
@@ -73,6 +79,12 @@ struct W {
         for (size_t i = 0; i < g.weapons.size() && i < 16; i++) u8(uint8_t(g.weapons[i].first)), u16(uint16_t(g.weapons[i].second));
     }
     void systems(const NetGear& g) { i32(g.sensors), i32(g.maneuver), u32(g.perks), u32(g.flaws); }
+    void ammo(const NetGear& g) {
+        for (size_t i = 0; i < g.weapons.size() && i < 16; ++i) {
+            const int rounds = g.startingAmmo[i];
+            u16(rounds >= 0 && rounds < kDefaultAmmo ? uint16_t(rounds) : kDefaultAmmo);
+        }
+    }
     void fire(const NetFire& f) {
         vec(f.muzzle), vec(f.aim), u16(uint16_t(f.weapon)), u8(f.target >= 0 ? uint8_t(f.target) : 255);
     }
@@ -118,6 +130,17 @@ struct R {
     void systems(NetGear& g) {
         g.sensors = i32(), g.maneuver = i32(), g.perks = u32(), g.flaws = u32();
         g.hasSystems = !bad;
+    }
+    void ammo(NetGear& g) {
+        if (g.weapons.empty() || n - i < 2 * g.weapons.size()) {
+            bad = true;
+            return;
+        }
+        g.startingAmmo.reserve(g.weapons.size());
+        for (size_t j = 0; j < g.weapons.size(); ++j) {
+            const uint16_t rounds = u16();
+            g.startingAmmo.push_back(rounds == kDefaultAmmo ? -1 : int(rounds));
+        }
     }
     NetFire fire(int sender) {
         NetFire f{sender, vec(), Vec3()};
@@ -408,6 +431,8 @@ std::vector<uint8_t> NetGame::helloPacket() const {
          (myGear_.hasSystems ? kGearSystems : 0));
     if (myGear_.hasSystems) w.systems(myGear_);
     w.u8(preferredTeam_ < 0 ? 255 : uint8_t(preferredTeam_));
+    if (myGear_.hasLoadout && myGear_.weapons.empty()) w.u8(1);
+    if (hasStartingAmmo(myGear_)) w.ammo(myGear_);
     return w.b;
 }
 
@@ -420,7 +445,15 @@ void NetGame::lobbyPacket(std::vector<uint8_t>& out) const {
         w.i32(p.kills), w.i32(p.deaths);
     }
     const auto systems = std::count_if(players_.begin(), players_.end(), [](const auto& p) { return p.gear.hasSystems; });
-    const bool lobbyDetails = (!isDuel(mode) && playerLimit_ < kMaxPlayers) || !gameName_.empty();
+    static_assert(kMaxPlayers <= 16, "The empty loadout mask has one bit per roster slot.");
+    uint16_t emptyLoadouts = 0;
+    uint16_t startingAmmo = 0;
+    for (size_t i = 0; i < players_.size(); ++i) {
+        const NetGear& gear = players_[i].gear;
+        if (gear.hasLoadout && gear.weapons.empty()) emptyLoadouts |= uint16_t(1u << i);
+        if (hasStartingAmmo(gear)) startingAmmo |= uint16_t(1u << i);
+    }
+    const bool lobbyDetails = (!isDuel(mode) && playerLimit_ < kMaxPlayers) || !gameName_.empty() || emptyLoadouts || startingAmmo;
     if (mode != Mode::Deathmatch || systems > 0 || lobbyDetails) w.u8(uint8_t(mode));
     if (systems > 0 || hasFlags(mode) || hasTeams(mode) || lobbyDetails) {
         w.u8(uint8_t(systems));
@@ -435,7 +468,13 @@ void NetGame::lobbyPacket(std::vector<uint8_t>& out) const {
     }
     if (lobbyDetails) {
         w.u8(uint8_t(playerLimit_));
-        if (!gameName_.empty()) w.str(gameName_);
+        if (!gameName_.empty() || emptyLoadouts || startingAmmo) w.str(gameName_);
+        if (emptyLoadouts || startingAmmo) w.u16(emptyLoadouts);
+        if (startingAmmo) {
+            w.u16(startingAmmo);
+            for (size_t i = 0; i < players_.size(); ++i)
+                if (startingAmmo & (1u << i)) w.ammo(players_[i].gear);
+        }
     }
     out = w.b;
 }
@@ -640,6 +679,16 @@ bool NetGame::readLobby(const uint8_t* p, size_t n, bool starting) {
     }
     const int nextCapacity = r.i < r.n ? r.u8() : kMaxPlayers;
     std::string nextGameName = r.i < r.n ? r.str() : std::string{};
+    if (r.n - r.i >= 2) {
+        const uint16_t emptyLoadouts = r.u16();
+        for (size_t i = 0; i < ps.size(); ++i)
+            if (emptyLoadouts & (1u << i)) ps[i].gear.hasLoadout = ps[i].gear.weapons.empty();
+    }
+    if (r.n - r.i >= 2) {
+        const uint16_t startingAmmo = r.u16();
+        for (size_t i = 0; i < ps.size() && !r.bad; ++i)
+            if (startingAmmo & (1u << i)) r.ammo(ps[i].gear);
+    }
     if (r.bad || nextCapacity < std::max(2, k) || nextCapacity > kMaxPlayers || nextGameName.size() > 40) return false;
     arena = std::move(nextArena), fragLimit = nextFragLimit, timeLimit = nextTimeLimit, seed = nextSeed;
     players_ = std::move(ps);
@@ -743,6 +792,8 @@ void NetGame::handle(const std::vector<uint8_t>& pkt, uint32_t ip, uint16_t port
                 if (capabilities & kGearSystems) r.systems(g);
                 const int choice = r.u8();
                 if (choice <= 1) team = choice;
+                if (g.weapons.empty() && r.i < r.n) g.hasLoadout = r.u8() == 1;
+                if (!g.weapons.empty() && r.i < r.n) r.ammo(g);
             } else if (r.i < r.n) r.systems(g);
             if (r.bad) return;
             if (!from) {

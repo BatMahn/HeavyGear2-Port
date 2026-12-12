@@ -89,7 +89,7 @@ fountains, lights, teleport…).
 | `SetUserObjective` ov0 | -8 slot, -4 status | `FUN_10133ad0` |
 | ov1 | -0xc slot, -8 string, -4 status | `FUN_10133a40` (8 slots, text upper-cased) |
 | ov2 | -0xc slot, -8 message index, -4 status | text from `FUN_1008d660` (mission UserMessageFile) |
-| `SetUserCheckpoint` ov0 / ov3 | -0x1c id, -0x18..-0x10 position, -0xc, -8, -4 label (string / message index) | `FUN_100d77c0` / `FUN_100d7a50` → `FUN_10108320` (26 slots, default label `Check %d`) |
+| `SetUserCheckpoint` ov0 / ov3 | -0x1c id, -0x18..-0x10 position, -0xc arrival radius, -8 one-shot arrival signal, -4 label (string / message index) | `FUN_100d77c0` / `FUN_100d7a50` → `FUN_10108320` (26 slots, default label `Check %d`) |
 | ov1 / ov4 | -0x20 id, -0x1c unit name, position, -4 label | |
 | ov2 / ov5 | -0x20 id, -0x1c unit reference, position, -4 label | |
 | `Select/Next/Prev/KillCheckpoint` | -4 id (Select, Kill) | `FUN_10108520` … |
@@ -99,10 +99,19 @@ fountains, lights, teleport…).
 | `GetUnitStatus` ov0 / ov1 | -4 unit reference / name; returns `UNIT_INFO` | `FUN_100d6850`: [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 SMS), [2] active radar (unit flag bit 20), [3]/[4] targeting, [5] state byte |
 | `LockForwardStick` | -8 unit, -4 on | |
 | `ControlCamera` ov0 | — (end) | `FUN_10092ff0(0)` |
-| ov1…ov5 | -4 duration, -8 skip signal, -0xc end signal; path name at -0x10 (ov1), -0x1c (ov2, look point -0x18), -0x14 (ov3 unit name / ov4 unit ref at -0x10), -0x18 (ov5, look path -0x10) | `FUN_100bc7e0` broadcasts camera signals to the world; a missing path broadcasts the skip signal |
+| ov1 | -0x14 eye speed, -0x10 eye path name | Look along the eye path |
+| ov2 | -0x20 eye speed, -0x1c eye path name, -0x18 look point | Look at a fixed point |
+| ov3 / ov4 | -0x18 eye speed, -0x14 eye path name, -0x10 look unit (name / reference) | Track a unit |
+| ov5 | -0x1c eye speed, -0x18 eye path name, -0x14 look speed, -0x10 look path name | Travel and look along paths at independent rates |
 | `SetCinematicControl` ov2 | -4 on | letterbox / cinematic mode |
 | `SetHitpoints` | -8 unit, -4 hit points (engine stores `hp << 14`) | |
 | `Invincible` | -8 unit, -4 on | unit flag bit 15 |
+
+Overloads 1–5 also take the end signal at -0xc, skip signal at -8 and timeout at -4. `FUN_1007d2d0`
+uses the authored speed and first horizontal keyframe tangent to advance each path. A timeout above 0.00001 s
+controls when the end signal fires. Otherwise the eye path must finish, or both paths must finish for overload 5.
+`FUN_100bc7e0` broadcasts the signals to the world. An unavailable primary path fires the skip signal.
+The native port computes the rates from its sampled mission curves.
 
 Message files (`Mission/<M>MSG.TXT`, named by the mission's 0x157 UserMessageFile) hold numbered lines `N :TEXT`.
 
@@ -122,16 +131,24 @@ Message files (`Mission/<M>MSG.TXT`, named by the mission's 0x157 UserMessageFil
 | 19 / 21 | friend entered / left the friendly notify range (ref 2) | +0x68 bit 0 |
 | 20 / 22 | friend detected / lost | +0x68 bit 2 |
 | 23 / 25 | focus unit entered / left the focus range (ref 3) | +0xc4 bit 0 |
-| 24 / 26 | focus detected / lost | +0xc4 bit 2 |
-| 27 | brain flag +0x1b | |
-| 28 | after a scripted custom signal (+0xcc) | |
+| 24 / 26 | focus sighted / lost within the visibility range | +0xc4 bit 2 |
+| 27 | the player selected this unit as a target | brain +0x1b changed from the previous state at +0x1c |
+| 28 | damage received, after the level event | damage level copied from brain +0xca to +0xcc for the dispatcher |
 | 29 / 30 | combat started / ended | +0x48 bit 0 |
 | 31 | every brain tick | |
 
 Script team numbers are mission teams minus 99 (99 neutral → 0, 100 the user's side → 1, 101 → 2…). Unit
 references: 0 and 6 the user, 4 the script's unit, 1 enemy in range, 2 friend in range, 3 focus, 5 attacker,
-7–0x11 / 0x12–0x17 the user's squad mates. Team alert (defcon) runs 0–5; `GetTeamDefcon` answers 6 for an
-unknown team.
+7–0x11 named campaign pilots, and 0x12–0x17 formation positions in the user's squad. Named references
+use the campaign pilot table in `FUN_100b47c0`. Team alert (defcon) runs 0–5. `GetTeamDefcon` answers 6
+for an unknown team.
+
+`FUN_100ba1c0` ranks eligible enemy and friendly contacts by the larger of their two horizontal axis
+separations. That distance drives the notify ranges and the engagement check.
+
+`FUN_101076c0` checks active checkpoints every three seconds. The player must be strictly inside the radius on
+both horizontal axes. The fallback check for squadmates includes the vertical axis. A match delivers the positive
+arrival signal once to the script instance that owns the checkpoint.
 
 `FullBrake` cancels the unit's active orders and stops movement. The AI holds its own movement and fire until a new
 order or a hit releases it. In Defection, this keeps Calesto from firing on Aller before the player reaches them.

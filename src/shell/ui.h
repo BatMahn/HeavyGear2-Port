@@ -39,7 +39,6 @@ public:
     Ldl& ldl() { return ldl_; }
     const ShellArt& art() const { return art_; }
     Audio* audio() const { return audio_; }
-    float shellVolume = 0.8f;
 
     // Frame: window size in pixels; input in window pixels.
     void begin(int w, int h);
@@ -49,9 +48,10 @@ public:
     void wheel(float dy) { wheel_ += dy; }
     void key(int sdlKey) { keys_.push_back(sdlKey); }
     void textInput(const std::string& t) { typed_ += t; }
+    void blockInput(bool blocked) { inputBlocked_ = blocked; }
     void end();  // hands the overlay to the renderer
-    float mouseX() const { return mx_; }
-    float mouseY() const { return my_; }
+    float mouseX() const { return inputBlocked_ ? -1.f : mx_; }
+    float mouseY() const { return inputBlocked_ ? -1.f : my_; }
 
     // Layout drawing. `path` is a top-level node or dotted path; the node is placed in `parent` (the screen
     // when omitted). Returns the node's rectangle.
@@ -107,10 +107,10 @@ public:
     // One-line text entry; returns true when Enter is pressed.
     bool textField(std::string& value, const UiRect& r, const TextStyle& st, size_t maxLen, bool focused);
     bool keyPressed(int sdlKey) const;
-    bool anyKeyPressed() const { return !keys_.empty(); }
-    bool mousePressed() const { return pressed_; }
-    bool mouseReleased() const { return released_; }
-    bool mouseHeld() const { return down_; }
+    bool anyKeyPressed() const { return !inputBlocked_ && !keys_.empty(); }
+    bool mousePressed() const { return !inputBlocked_ && pressed_; }
+    bool mouseReleased() const { return !inputBlocked_ && released_; }
+    bool mouseHeld() const { return !inputBlocked_ && down_; }
     void playSound(const std::string& wav, float vol = 1.f);
     void cursor();  // draw the mouse pointer (Scursor1)
 
@@ -145,13 +145,14 @@ private:
     Blend blend_ = Blend::Alpha;
     int W_ = 640, H_ = 480;
     float mx_ = -1, my_ = -1, wheel_ = 0;
+    bool inputBlocked_ = false;
     bool down_ = false, pressed_ = false, released_ = false;
     std::vector<int> keys_;
     std::string typed_;
     std::string clicked_, hot_, lastHot_, pressedOn_;
     int caretBlink_ = 0;
 public:
-    float wheelDelta() const { return wheel_; }
+    float wheelDelta() const { return inputBlocked_ ? 0.f : wheel_; }
     const std::string& typed() const { return typed_; }
     float scale() const { return s_; }
     // Drop cached textures with ids at or above `firstId` (released by the renderer after a mission).

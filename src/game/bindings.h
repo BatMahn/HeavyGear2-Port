@@ -69,6 +69,7 @@ private:
     struct Device {
         SDL_Joystick* handle = nullptr;
         std::string identity;
+        std::string bindingIdentity;
         std::vector<Sint16> axes;
         std::vector<Uint8> hats;
         int buttons = 0;

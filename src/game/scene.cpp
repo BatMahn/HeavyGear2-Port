@@ -127,10 +127,27 @@ GpuMesh* Scene::model(const std::string& name) {
         std::vector<DrawBatch> batches;
         appendModel(m, v, batches);
         mesh = r_.createMesh(v, std::move(batches));
-        // the polygons the collision pass tests (collision.h)
-        auto cm = std::make_unique<CollMesh>();
-        buildCollMesh(m, *cm);
-        coll_[key] = std::move(cm);
+        auto collider = std::make_unique<StaticCollider>();
+        buildCollMesh(m, collider->mesh);
+        if (!hasTerrain_) {
+            // The original builds a separate static proxy for each piece of a room such as the T06 hull.
+            std::function<void(int, const Mat4&)> walk = [&](int fi, const Mat4& parent) {
+                while (fi >= 0 && size_t(fi) < m.frames.size()) {
+                    const Frame& f = m.frames[size_t(fi)];
+                    const Mat4 w = frameMatrix(f) * parent;
+                    if (f.mesh >= 0) {
+                        StaticCollider::Part part;
+                        part.transform = w;
+                        buildFrameCollMesh(m, fi, part.mesh);
+                        if (!part.mesh.empty()) collider->parts.push_back(std::move(part));
+                    }
+                    if (f.child >= 0) walk(f.child, w);
+                    fi = f.sibling;
+                }
+            };
+            walk(0, Mat4::identity());
+        }
+        coll_[key] = std::move(collider);
     } else {
         SDL_Log("model not found: %s", name.c_str());
     }
@@ -712,7 +729,10 @@ void Scene::addInstance(size_t index) {
         if (inst.mesh) {
             std::string key = modelKey(fs_, mdl);
             auto ci = coll_.find(key);
-            if (ci != coll_.end() && ci->second && !ci->second->empty() && inst.collides) inst.coll = ci->second.get();
+            if (ci != coll_.end() && !ci->second->mesh.empty() && inst.collides) {
+                inst.coll = &ci->second->mesh;
+                if (o.type == 0x5a) inst.hullParts = &ci->second->parts;
+            }
             // rigid inverse: transpose the rotation, rotate the negated translation
             Mat4 inv = Mat4::identity();
             for (int r2 = 0; r2 < 3; r2++)
@@ -722,7 +742,8 @@ void Scene::addInstance(size_t index) {
             inv.m[3][0] = -it.x, inv.m[3][1] = -it.y, inv.m[3][2] = -it.z;
             inst.inv = inv;
         }
-        instances_.push_back(inst);
+        if (!hasTerrain_ && inst.rig && inst.collides) hullProbeSphere(inst);
+        instances_.push_back(std::move(inst));
         int idx = int(instances_.size()) - 1;
         if (bridgeOf_.size() < instances_.size()) bridgeOf_.resize(instances_.size(), -1);
         if (o.type == 0x13f && instances_.back().coll) addBridge(idx, mdl);
@@ -890,21 +911,35 @@ void Scene::posed(const Instance& i) const {
     i.poseDirty = false;
 }
 
-// The proxy's box (FUN_100a5ff0 / FUN_100a6240): a static model's world box, at least 1 m on each axis; a rigged
-// unit's bounding sphere.
+namespace {
+Scene::ProbeBounds meshBox(const CollMesh& mesh, const Mat4& world) {
+    const Vec3& a = mesh.lo;
+    const Vec3& b = mesh.hi;
+    Scene::ProbeBounds box{{1e9f, 1e9f, 1e9f}, {-1e9f, -1e9f, -1e9f}};
+    for (int k = 0; k < 8; ++k) {
+        const Vec3 p = world.transformPoint(Vec3(k & 1 ? b.x : a.x, k & 2 ? b.y : a.y, k & 4 ? b.z : a.z));
+        box.lo = Vec3(std::min(box.lo.x, p.x), std::min(box.lo.y, p.y), std::min(box.lo.z, p.z));
+        box.hi = Vec3(std::max(box.hi.x, p.x), std::max(box.hi.y, p.y), std::max(box.hi.z, p.z));
+    }
+    // FUN_100a6240 widens each axis thinner than 1 m by 0.5 m on each side.
+    if (box.hi.x - box.lo.x < 1.f) box.lo.x -= 0.5f, box.hi.x += 0.5f;
+    if (box.hi.y - box.lo.y < 1.f) box.lo.y -= 0.5f, box.hi.y += 0.5f;
+    if (box.hi.z - box.lo.z < 1.f) box.lo.z -= 0.5f, box.hi.z += 0.5f;
+    return box;
+}
+
+bool overlaps(const Scene::ProbeBounds& a, const Scene::ProbeBounds& b) {
+    return a.hi.x >= b.lo.x && a.lo.x <= b.hi.x && a.hi.y >= b.lo.y && a.lo.y <= b.hi.y &&
+           a.hi.z >= b.lo.z && a.lo.z <= b.hi.z;
+}
+}  // namespace
+
+// The proxy's box (FUN_100a5ff0 / FUN_100a6240): a static model's world box or a rigged unit's bounding sphere.
 void Scene::instanceBox(const Instance& i, Vec3& lo, Vec3& hi) const {
     lo = Vec3(1e9f, 1e9f, 1e9f), hi = Vec3(-1e9f, -1e9f, -1e9f);
     if (i.coll) {
-        const Vec3 &a = i.coll->lo, &b = i.coll->hi;
-        for (int k = 0; k < 8; k++) {
-            Vec3 p = i.world.transformPoint(Vec3(k & 1 ? b.x : a.x, k & 2 ? b.y : a.y, k & 4 ? b.z : a.z));
-            lo = Vec3(std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z));
-            hi = Vec3(std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z));
-        }
-        // FUN_100a6240: an axis thinner than 1 m is widened by 0.5 m each way
-        if (hi.x - lo.x < 1.f) lo.x -= 0.5f, hi.x += 0.5f;
-        if (hi.y - lo.y < 1.f) lo.y -= 0.5f, hi.y += 0.5f;
-        if (hi.z - lo.z < 1.f) lo.z -= 0.5f, hi.z += 0.5f;
+        const ProbeBounds box = meshBox(*i.coll, i.world);
+        lo = box.lo, hi = box.hi;
     } else if (i.rig && i.rig->radius > 0) {
         Vec3 c = i.world.transformPoint(i.rig->centre);
         float r = i.rig->radius;
@@ -919,9 +954,65 @@ void Scene::gridInsert(int idx) {
         for (int tx = tileOf(i.wlo.x); tx <= tileOf(i.whi.x); tx++) grid_[size_t(tz * 128 + tx)].push_back(idx);
 }
 
-bool Scene::segmentInstance(const Instance& i, const Vec3& a, const Vec3& b, SegmentHit& hit, int object) const {
+bool Scene::bodyProbeBounds(int object, const Mat4& rotation, const Vec3& pos, const Vec3& advance, ProbeBounds& out) const {
+    for (const Instance& i : instances_) {
+        if (i.object != object || !i.rig || i.rig->radius <= 0.f) continue;
+        const bool posedSphere = i.hullRadius > 0.f;
+        const Vec3 c = pos + rotation.transformDir(posedSphere ? i.hullCentre : i.rig->centre);
+        const float r = posedSphere ? i.hullRadius : i.rig->radius;
+        const Vec3 edge(r, r, r);
+        out.lo = c - edge + Vec3(std::min(0.f, advance.x), std::min(0.f, advance.y), std::min(0.f, advance.z));
+        out.hi = c + edge + Vec3(std::max(0.f, advance.x), std::max(0.f, advance.y), std::max(0.f, advance.z));
+        return true;
+    }
+    return false;
+}
+
+void Scene::hullProbeSphere(Instance& i) const {
+    // FUN_10017ff0 takes the model's assembled geometry. A gear's unanimated parts are spread across the model
+    // differently from its opening pose, which moves the sphere relative to its feet.
+    posed(i);
+    const Mat4 inverse = affineInverse(i.world);
+    std::vector<Vec3> vertices;
+    Vec3 lo(1e9f, 1e9f, 1e9f), hi(-1e9f, -1e9f, -1e9f);
+    for (size_t fi = 0; fi < i.rig->model.frames.size(); ++fi) {
+        const Frame& frame = i.rig->model.frames[fi];
+        if (frame.mesh < 0 || i.poseHidden[fi]) continue;
+        const Mat4 local = i.pose[fi] * inverse;
+        for (const Vec3& v : i.rig->model.meshes[size_t(frame.mesh)].v) {
+            const Vec3 p = local.transformPoint(v);
+            lo = Vec3(std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z));
+            hi = Vec3(std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z));
+            vertices.push_back(p);
+        }
+    }
+    if (vertices.empty()) return;
+    i.hullCentre = (lo + hi) * 0.5f;
+    float r2 = 0.f;
+    for (const Vec3& p : vertices) {
+        const Vec3 offset = p - i.hullCentre;
+        r2 = std::max(r2, dot(offset, offset));
+    }
+    i.hullRadius = std::sqrt(r2);
+}
+
+bool Scene::segmentInstance(const Instance& i, const Vec3& a, const Vec3& b, SegmentHit& hit, int object,
+                            const ProbeBounds* body) const {
     bool found = false;
-    if (i.coll) {
+    if (body && i.coll && i.hullParts && !i.hullParts->empty()) {
+        // FUN_100a0b00 checks the body's swept box against each static proxy before it traces the biped's probes.
+        for (const auto& part : *i.hullParts) {
+            const Mat4 world = part.transform * i.world;
+            if (!overlaps(*body, meshBox(part.mesh, world))) continue;
+            const Mat4 inv = affineInverse(world);
+            CollHit ch;
+            ch.t = hit.t;
+            if (part.mesh.segment(inv.transformPoint(a), inv.transformPoint(b), ch)) {
+                hit.t = ch.t, hit.n = normalize(world.transformDir(ch.n)), hit.object = object;
+                found = true;
+            }
+        }
+    } else if (i.coll) {
         CollHit ch;
         ch.t = hit.t;
         if (i.coll->segment(i.inv.transformPoint(a), i.inv.transformPoint(b), ch)) {
@@ -945,7 +1036,8 @@ bool Scene::segmentInstance(const Instance& i, const Vec3& a, const Vec3& b, Seg
     return found;
 }
 
-bool Scene::segment(const Vec3& a, const Vec3& b, int ignoreObject, int units, SegmentHit& hit, bool endInBox) const {
+bool Scene::segment(const Vec3& a, const Vec3& b, int ignoreObject, int units, SegmentHit& hit, bool endInBox,
+                    const ProbeBounds* body) const {
     static const bool prof = getenv("HG2_PROF") != nullptr;
     Uint64 t0 = prof ? SDL_GetTicksNS() : 0;
     struct Done {
@@ -965,13 +1057,14 @@ bool Scene::segment(const Vec3& a, const Vec3& b, int ignoreObject, int units, S
         Vec3 blo = i.wlo, bhi = i.whi;
         if (!i.coll) instanceBox(i, blo, bhi);
         if (hi.x < blo.x || lo.x > bhi.x || hi.y < blo.y || lo.y > bhi.y || hi.z < blo.z || lo.z > bhi.z) return;
+        if (body && !overlaps(*body, {blo, bhi})) return;
         if (endInBox) {
             auto in = [&](const Vec3& p) {
                 return p.x >= blo.x && p.x <= bhi.x && p.y >= blo.y && p.y <= bhi.y && p.z >= blo.z && p.z <= bhi.z;
             };
             if (!in(a) && !in(b)) return;
         }
-        if (segmentInstance(i, a, b, hit, i.object)) found = true;
+        if (segmentInstance(i, a, b, hit, i.object, body)) found = true;
     };
     if (!grid_.empty())
         for (int tz = tileOf(lo.z); tz <= tileOf(hi.z); tz++)

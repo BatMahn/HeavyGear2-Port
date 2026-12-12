@@ -14,6 +14,7 @@
 namespace hg2 {
 
 namespace {
+constexpr float kProjectileGravity = 20.f;  // DAT_10163ae8
 // Weapon effect tables, filled once by FUN_100e4ca0. An ammo class byte c (a projectile's +0x1d8, from the weapon's
 // Trail_Effect; the artillery shell sets 0x1f) is read as row c / 10 and size c % 10 (S, M, L); anything past
 // row 7 or size 2 falls back to row 0. Each row (0x1026935c, 8 bytes) holds the trail colour, the trail row and the
@@ -72,9 +73,9 @@ Mat4 along(const Vec3& from, const Vec3& dir, float len, float w) {
 }
 
 bool isUnitClass(int type) {
-    // Bipeded, Turret, Jeep, HoverTank, Infantery, Mount, ChickenWalker, Plane objects
+    // Bipeds, turrets, Jeeps, hovertanks, infantry, mounts, chicken walkers, Frames and planes.
     return type == 0x48 || type == 0x4b || type == 0x4e || type == 0x4f || type == 0x50 || type == 0x51 ||
-           type == 0x52 || type == 0x55;
+           type == 0x52 || type == 0x53 || type == 0x55;
 }
 }  // namespace
 
@@ -119,12 +120,33 @@ bool Combat::init(const FileSystem& fs, Scene& scene, const GearDef& def, int pl
     return true;
 }
 
-// Loadout from the authored hardpoints. The shell can replace it with the selected variant.
-std::vector<Loadout> Combat::buildLoadout(const GearDef& def, bool playerFallback) {
+const WeaponDef* Combat::missionWeapon(int index, int family) {
+    const auto& defs = scene_->mission().weaponDefs;
+    if (index < 0 || size_t(index) >= defs.size() || !defs[size_t(index)]) return nullptr;
+    auto [it, inserted] = missionWeapons_.try_emplace({index, family}, *defs[size_t(index)]);
+    if (inserted) {
+        WeaponDef& weapon = it->second;
+        weapon.family = family;
+        if (weapon.name.empty()) {
+            if (const char* name = weaponForHardpointKeyword(family)) weapon.name = name;
+        }
+    }
+    return &it->second;
+}
+
+// FUN_10085570 passes the master weapon table (+0x544) to Bipeds and Frames and the mission's table (+0x528)
+// to the other factories. FUN_1004bcf0 passes the hardpoint's raw index to the chosen table.
+std::vector<Loadout> Combat::buildLoadout(const GearDef& def, bool master, bool playerFallback) {
     std::vector<Loadout> out;
     for (auto& hp : def.hardpoints) {
         if (hp.weapon == 0xc1) {
-            out.push_back({&bareHands_, hp.slot, -1, 0});
+            // The original HAND constructor leaves the HUD count at zero for mission hardpoints.
+            out.push_back({&bareHands_, hp.slot, -1, 0, 0, 0});
+            continue;
+        }
+        if (!master) {
+            if (const WeaponDef* weapon = missionWeapon(hp.definition, hp.weapon))
+                out.push_back({weapon, hp.slot, weapon->type == 2 ? -1 : std::max(0, weapon->ammunition), 0});
             continue;
         }
         if (hp.definition > 0 && size_t(hp.definition) < weapons_.size() && !weapons_[size_t(hp.definition)].name.empty()) {
@@ -159,9 +181,18 @@ void Combat::setLoadout(int object, const std::vector<std::pair<int, int>>& weap
             out.push_back({&w, slot, ammo, 0, 0, limit});
         }
     }
-    if (out.empty()) return;
+    if (out.empty() && !weapons.empty()) return;
+    // Variants describe mounted weapons. Manipulator arms still provide a built-in HAND.
+    const Unit& unit = it->second;
+    const auto hands = std::find_if(unit.loadout.begin(), unit.loadout.end(),
+        [&](const Loadout& weapon) { return weapon.def == &bareHands_; });
+    constexpr int variantHands = 2;
+    if (hands != unit.loadout.end() || (unit.gear && ((unit.perksBase >> 27) & 3))) {
+        const int slot = hands != unit.loadout.end() ? hands->slot : 1;
+        out.push_back({&bareHands_, slot, -1, 0, 0, variantHands});
+    }
     // ranged weapons first: melee weapons share a hand with a gun and are the last resort
-    it->second.first = out.front().def;  // +0xb88 keeps the placement order (FUN_1004f730)
+    it->second.first = out.empty() ? nullptr : out.front().def;  // +0xb88 keeps the placement order (FUN_1004f730)
     std::stable_partition(out.begin(), out.end(), [](const Loadout& l) { return l.def->type != 2; });
     it->second.loadout = out;
     it->second.broken.assign(out.size(), false);
@@ -189,6 +220,9 @@ void Combat::setSystems(int object, int sensors, int maneuver, uint32_t perks, u
     Unit& u = it->second;
     u.sensors = sensors;
     u.maneuverStat = u.maneuverNow = maneuver;
+    // Some training variants omit the chassis' fixed manipulator arms from their perk word.
+    constexpr uint32_t manipulatorArms = 3u << 27;
+    if ((perks & manipulatorArms) == 0) perks |= u.perksBase & manipulatorArms;
     u.perks = u.perksBase = perks;
     u.flaws = u.flawsBase = flaws;
 }
@@ -214,7 +248,10 @@ void Combat::setStats(int object, int armor, int fireControl) {
 
 void Combat::addUnit(int object, const GearDef& def) {
     Unit u;
-    u.loadout = buildLoadout(def, object == playerObject_);
+    const auto& objects = scene_->mission().objects;
+    const int type = object >= 0 && size_t(object) < objects.size() ? objects[size_t(object)].type : 0;
+    const bool master = type == 0x48 || type == 0x53;
+    u.loadout = buildLoadout(def, master, object == playerObject_);
     u.first = u.loadout.empty() ? nullptr : u.loadout.front().def;
     u.broken.assign(u.loadout.size(), false);
     resetWeaponSelection(u);
@@ -231,10 +268,7 @@ void Combat::addUnit(int object, const GearDef& def) {
     for (int i = 0; i < 6; i++) u.sens.det[i] = def.detection[i];
     u.maneuverNow = def.maneuverability;
     u.movement = u.movementBase = std::max(1, def.movement1);
-    {
-        const auto& objs = scene_->mission().objects;
-        u.gear = object >= 0 && size_t(object) < objs.size() && objs[size_t(object)].type == 0x48;
-    }
+    u.gear = type == 0x48;
     u.damageTexture = def.damageTexture;
     structure_.erase(object);
     aimTarget_.erase(object);
@@ -521,7 +555,8 @@ bool Combat::fire(int shooter, const Vec3& muzzle, const Vec3& aim, FiredShot* s
 
 bool Combat::fireSelected(int shooter, Unit& u, int index, const Vec3& muzzle, const Vec3& aim, FiredShot* shot) {
     Loadout& l = u.loadout[size_t(index)];
-    if (l.cooldown > 0 || l.ammo == 0 || u.broken[size_t(index)]) return false;
+    // Float subtraction can leave a positive residue when the cooldown is an exact number of updates.
+    if (l.cooldown > 1e-6f || l.ammo == 0 || u.broken[size_t(index)]) return false;
     const WeaponDef& w = *l.def;
     // the weapon's cadence (FUN_100ece00 / FUN_100ef270 / FUN_100ecd40): Next_Round_Time between rounds; after Burst
     // rounds a NextBurst pause, after which Next_Round_Time runs again
@@ -531,7 +566,11 @@ bool Combat::fireSelected(int shooter, Unit& u, int index, const Vec3& muzzle, c
     if (l.ammo > 0) l.ammo--;
     const auto target = aimTarget_.find(shooter);
     const int locked = emitShot(shooter, w, muzzle, aim, target == aimTarget_.end() ? -1 : target->second);
-    if (shot) *shot = {&w == &bareHands_ ? FiredShot::kBareHands : int(&w - weapons_.data()), locked};
+    if (shot) {
+        const auto definition = std::find_if(weapons_.begin(), weapons_.end(), [&](const WeaponDef& def) { return &def == &w; });
+        const int weaponId = &w == &bareHands_ ? FiredShot::kBareHands : definition == weapons_.end() ? -1 : int(definition - weapons_.begin());
+        *shot = {weaponId, locked};
+    }
     return true;
 }
 
@@ -606,10 +645,19 @@ int Combat::emitShot(int shooter, const WeaponDef& w, const Vec3& muzzle, const 
         return -1;
     }
     const bool thrown = w.type == 3 || w.type == 7 || w.type == 0x84;
-    float speed = thrown ? std::max(1.f, w.velocity) : std::max(60.f, w.velocity);
+    const bool mortar = w.mortar();
+    const float speed = std::max(thrown || mortar ? 1.f : 60.f, w.velocity);
     if (thrown && !space_)
         dir = normalize(dir + Vec3(0, 0.40f, 0));
+    if (mortar) {
+        if (dot(dir, dir) == 0.f) return -1;
+        // FUN_100e8cb0 / FUN_100e8e40 raise the mortar from the sight line to the target.
+        const float lift = 0.5f * std::asin(std::min(1.f, kProjectileGravity * length(aim - muzzle) / (speed * speed)));
+        const Vec3 up = normalize(Vec3(0, 1, 0) - dir * dir.y);
+        dir = normalize(dir * std::cos(lift) + up * std::sin(lift));
+    }
     Shot sh{muzzle, dir * speed, thrown ? 4.f : range / speed, &w, false, shooter};
+    if (mortar) sh.launchOrigin = muzzle;
     // guided missiles take the shooter's target (the user's HUD target, an AI's brain target) and home on it while
     // the shooter's radar isn't jammed (FUN_100e62b0); there is no lock roll
     if (target >= 0 && target != shooter && alive(target) &&
@@ -626,7 +674,8 @@ bool Combat::explosive(const WeaponDef& w) {
     // launcher projectiles (vtable 0x101498f0 family: rocket pods, bazookas, mortars, grenade launchers, missiles)
     // carry an ammo class and explode; cannon, machine-gun, laser and rail rounds are bullets (0x101487a8) that
     // spark. Launchers whose weapon has no Trail_Effect get class 0 (FUN_100e8570); thrown grenades explode too.
-    return !w.beam() && (w.trailEffect >= 0 || w.collateralRadius > 0.f || w.type == 3 || w.type == 7 || w.type == 0x84);
+    const bool launcher = w.family == 0xb4 || (w.family >= 0xba && w.family <= 0xbd);
+    return !w.beam() && (launcher || w.trailEffect >= 0 || w.collateralRadius > 0.f || w.type == 3 || w.type == 7 || w.type == 0x84);
 }
 
 int Combat::startTrail(int c, const Vec3& pos) {
@@ -722,8 +771,9 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
     if (u == units_.end()) {
         auto st = structure_.find(object);
         if (st != structure_.end()) {  // buildings: structure points
-            hits.push_back({object, shooter, 2});
-            if (st->second > 0 && (st->second -= d) <= 0) destroyObject(object, p);
+            const bool standing = st->second > 0;
+            hits.push_back({object, shooter, 2, standing});
+            if (standing && (st->second -= d) <= 0) destroyObject(object, p);
         }
         // (a unit-class object without a definition can't exist in the original - every object is built from one -
         // so the port's old 600-damage kill for those is gone; they just take no damage)
@@ -737,6 +787,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
         return;
     }
     int level = 2;
+    bool damageEvent = false;
     bool finished = false;  // FUN_10062980 already ran for this hit
     if (!un.invincible) {
         // FUN_100f3630: the hit's direction against the unit's axes; within 60 deg of its fore-aft axis it is a
@@ -769,10 +820,12 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
         uint32_t crit = 0;
         if (!un.armoured) {
             lost = d;
+            damageEvent = true;
         } else {
             // FUN_100618a0 / FUN_10058fd0: D >= 6A destroys, >= 3A heavy, >= 2A medium, >= 0.2A light
             const int sev = d >= 6.f * A ? 6 : d >= 3.f * A ? 3 : d >= 2.f * A ? 2 : d >= 0.2f * A ? 1 : 0;
             crit = criticalRoll(object, un, float(sev), mask);
+            damageEvent = (crit & 0x70000000u) != 0;  // FUN_10059733 / FUN_100638fe store a damage level for these flags
             // First Critical in FUN_10063460 checks the hostile hit's medium/heavy bits before system damage.
             if ((crit & 0x60000000u) && shooter >= 0) {
                 const auto& objects = scene_->mission().objects;
@@ -803,7 +856,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
                 finishGear(object, un, p, later, kill);
                 finished = true;
                 if (!kill) {
-                    hits.push_back({object, shooter, level});
+                    hits.push_back({object, shooter, level, damageEvent});
                     hitsBy[shooter]++;
                     return;
                 }
@@ -827,7 +880,7 @@ void Combat::applyDamage(int object, int shooter, float d, const Vec3& p, uint32
         }
         if (un.hp > 0 && before > un.maxHp * 0.5f && un.hp <= un.maxHp * 0.5f) damaged.push_back(object);
     }
-    hits.push_back({object, shooter, level});
+    hits.push_back({object, shooter, level, damageEvent});
     hitsBy[shooter]++;
     if (un.hp <= 0 && un.gear && !finished && !un.ejected && un.dying < 0) {
         // armour worn to nothing: the next hit is a 0x100000 in the original (D >= 6 x 0); finish it the same way
@@ -933,7 +986,8 @@ void Combat::finishGear(int object, Unit& u, const Vec3& p, bool delayed, bool& 
     // not a grenade / haywire / remote charge) a new weapon object of the same keyword and definition is made
     // (FUN_10049f40), given the gear's rounds (+0x1d4 / +0x1d8) and hardpoint (+0x2b0), no owner (+0x278 = 0), a
     // 40 s life (+0x300) and the gear's transform: the gun is left lying where the gear stood. It is not a pilot.
-    if (!delayed && float(rand() % 32768) * 3.0518509e-05f > 0.25f && !space_ && u.first && u.first->type <= 2) {
+    if (!delayed && float(rand() % 32768) * 3.0518509e-05f > 0.25f && !space_ &&
+        u.first && u.first != &bareHands_ && u.first->type <= 2) {
         Dropped d{{u.first, 1, -1, 0}, Mat4::identity(), 40.f};
         for (auto& l : u.loadout)
             if (l.def == u.first) { d.weapon = l; break; }
@@ -1257,8 +1311,16 @@ void Combat::update(float dt) {
     }
     for (size_t i = 0; i < shots_.size();) {
         Shot& s = shots_[i];
+        // FUN_100df050 expires a moving round only after its current position passes its range.
+        // A shot still checks for a hit on the step that takes it past the limit.
+        const bool mortar = s.def->mortar();
+        bool dead = s.life < 0.f;
+        if (mortar) {
+            const Vec3 travelled = s.pos - s.launchOrigin;
+            dead = dot(travelled, travelled) > s.def->maxRange * s.def->maxRange;
+        }
         s.life -= dt;
-        bool dead = s.life <= 0;
+        if (s.beam) dead = s.life <= 0.f;
         if (!s.beam && !dead && s.target >= 0 && !radarJammed(s.shooter) && alive(s.target)) {  // guided: turn towards the target
             Vec3 tp;
             if (scene_->objectPosition(s.target, tp)) {
@@ -1272,7 +1334,7 @@ void Combat::update(float dt) {
         if (!s.beam && dead && explosive(*s.def)) impact(s.pos, *s.def, -1, s.shooter, 1.f, true);  // end of flight
         if (!s.beam && !dead) {
             const bool thrown = s.def->type == 3 || s.def->type == 7 || s.def->type == 0x84;
-            if (thrown && !space_) s.vel.y -= 20.f * dt;
+            if ((thrown || mortar) && !space_) s.vel.y -= kProjectileGravity * dt;  // FUN_100e7910
             Vec3 next = s.pos + s.vel * dt;
             // near misses: every unit whose 32 m cell (FUN_100a48c0: x 0.5 >> 4 on the terrain grid) the round's
             // step touches, its shooter aside
@@ -1359,8 +1421,9 @@ std::string Combat::status() const {
     const Loadout& l = u.loadout[size_t(u.selected)];
     char buf[128];
     int armour = int(100.f * health(playerObject_) + 0.5f);
-    if (l.ammo < 0) snprintf(buf, sizeof buf, "armour %d%%  %s  [%d/%zu]", armour, l.def->name.c_str(), u.selected + 1, u.loadout.size());
-    else snprintf(buf, sizeof buf, "armour %d%%  %s  ammo %d  [%d/%zu]", armour, l.def->name.c_str(), l.ammo, u.selected + 1, u.loadout.size());
+    const int displayAmmo = l.def == &bareHands_ ? l.ammoLimit : l.ammo;
+    if (displayAmmo < 0) snprintf(buf, sizeof buf, "armour %d%%  %s  [%d/%zu]", armour, l.def->name.c_str(), u.selected + 1, u.loadout.size());
+    else snprintf(buf, sizeof buf, "armour %d%%  %s  ammo %d  [%d/%zu]", armour, l.def->name.c_str(), displayAmmo, u.selected + 1, u.loadout.size());
     return buf;
 }
 

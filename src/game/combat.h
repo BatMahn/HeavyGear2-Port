@@ -28,7 +28,7 @@ struct Loadout {
 
 struct FiredShot {
     static constexpr int kBareHands = 0xffff;
-    int weapon = -1;  // MstrWpns.bin index or the built-in bare hands attack
+    int weapon = -1;  // MstrWpns.bin index or the built-in bare hands attack, for networked gear
     int target = -1;  // scene object actually locked by this shot
 };
 
@@ -185,7 +185,7 @@ public:
     // Damage taken by mission objects (index -> damage) and destruction callbacks.
     std::vector<float> damage;
     std::vector<int> destroyed;  // objects destroyed since last drain
-    struct Hit { int victim, shooter, level; };
+    struct Hit { int victim, shooter, level; bool damageEvent = false; };  // the hit wrote the brain's damage event (+0xca)
     std::vector<Hit> hits;       // hits since last drain
     // Rounds sharing a unit's 32 m collision cell this frame (the collision sweep FUN_100a11b0 calls every object
     // of the cell's lists with vtable +0xc4 for a round, before any box test): drained by the game into the AI.
@@ -243,6 +243,7 @@ private:
         int shooter;
         int target = -1;     // guided missiles home on it while the shooter's radar isn't jammed (FUN_100e62b0)
         int trail = 0;       // attached trail effect (Particles handle), 0 if none
+        Vec3 launchOrigin;   // mortar range is measured from the launch position
     };
     std::map<int, int> aimTarget_;
     std::map<int, float> speeds_;  // forward speed of each simulated body this frame (vtable +0x164)
@@ -371,7 +372,9 @@ private:
     void destroyObject(int object, const Vec3& p);
     std::map<int, float> structure_;  // destructible objects without an armour stat: structure points left
     std::unordered_set<int> remoteStructures_;
-    std::vector<Loadout> buildLoadout(const GearDef& def, bool playerFallback);
+    const WeaponDef* missionWeapon(int index, int family);
+    std::vector<Loadout> buildLoadout(const GearDef& def, bool master, bool playerFallback);
+    std::map<std::pair<int, int>, WeaponDef> missionWeapons_;  // a local definition may use more than one factory
     void partDestroyed(int object, Unit& u, Part& part, const Vec3& at);
 
     Scene* scene_ = nullptr;

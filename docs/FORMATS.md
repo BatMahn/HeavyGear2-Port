@@ -739,6 +739,11 @@ The host honors team choices, balances players who chose automatic assignment, a
 for the duration of the match. The END winner in team modes is the team index (`0` or `1`). Type 13 CHAT
 carries `{u8 team-only, text}` in the lobby and the match. The host forwards it to the audience using the sending player's roster ID.
 LOBBY and START append an optional `u8` capacity and optional game name after the mode and team data.
+An explicit empty refit appends a byte of value 1 to HELLO after the team preference. LOBBY and START
+append a `u16` bit mask after the game name, with one bit per roster position for an explicitly empty loadout.
+For a gear with mounts, HELLO can append one `u16` starting round count per mount after the team preference.
+LOBBY and START can append a second `u16` roster mask after the empty-refit mask, then the same round counts
+for each marked player, in roster and mount order. The value `65535` selects the master weapon default.
 LAN offers include the lobby's current capacity and use the game name when set. Type 14 REJECT carries a
 `u8` reason to unassigned guests (`0` for full, `1` for a match in progress).
 
@@ -1207,8 +1212,10 @@ body's origin is d under the water level (`FUN_10095bc0`, d at most r), against 
 buoyancy term; the water drag is the only water force (`FUN_1003d540`, +0x11e0, is a pull toward a point past 8 m, not
 water). Entering / leaving the water spawns the splash (`FUN_10036510`, `WS_LAND` in `FUN_1003af10`).
 **Space** (`FUN_1003ad50`: with DAT_1026667c + 0x14d the gear runs vtable +0x250 `FUN_1003b850` instead of +0x24c):
-no gravity term at all; while a ground contact (+0xfe0) is within 1.1 and the timer +0x1098 has run out, a 1 g pull
-(−m × 20) along the contact normal (+0xfc0); off the ground (`FUN_1003c480`) thrusters (3 + 0.25 Maneuver) (+0x1028)
+no gravity term at all. A valid ground contact (+0xfe0) pulls the gear along the contact normal (+0xfc0) at 1 g
+(−m × 20) after the timer +0x1098 runs out. The routine compares 1.1 to the length of the contact normal.
+`FUN_10063a10` sets the timer to 2 s when dispatching Jump or Jump Jets.
+Off the ground (`FUN_1003c480`) thrusters (3 + 0.25 Maneuver) (+0x1028)
 × the command +0x1030 / +0x1040 in the body frame, which `FUN_10063a10` sets every frame in space: +0x1040 = +1 with
 Throttle Increase, −1 with Decrease, else 0 (in space these keys leave the throttle setting +0x1b18 alone), then
 + the setting in forward mode (+0x1b1c) or − it in reverse; the sidestep axis ±2 sideways. The port's old 0.35 g is gone.

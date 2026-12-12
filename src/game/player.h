@@ -76,7 +76,7 @@ public:
     float eyeHeight() const;
     // External camera (FUN_1007c9f0): pivots on the body's bounding-sphere centre, `zoom` sphere radii away, raised
     // by `pitch` and turned by `orbit` about the body's own heading (it follows the root, so a sidestep swings it).
-    void chaseCamera(Vec3& eye, Vec3& target, float pitch, float orbit, float zoom = 2.f) const;
+    Vec3 chaseCamera(Vec3& eye, Vec3& target, float pitch, float orbit, float zoom = 2.f) const;
     float boundingRadius() const { return boundR_; }
     float legAngle() const { return legs_; }  // sidestep leg swing (radians, + right)
     // Cockpit camera at the pilot's eye looking along yaw + orbit.
@@ -113,7 +113,10 @@ private:
     // pushed through objects (FUN_100a63d0's second loop), gathered after the move and applied to the velocity in the
     // next physics step (FUN_10058710).
     struct Contact { Vec3 p, n; float depth, k, c; };
-    float support(Vec3& normal, int& object);
+    struct Support { Vec3 p, n; int object = -1; };
+    Support support(const Vec3& advance = {});
+    void groundStep(float dt);
+    void spaceStep(float dt, const Vec3& fwd, const Vec3& right, const Vec3& up, const Vec3& travel, float travelShare);
     // Per-class ground contact (the class vtables' +0x28c probes and +0x170 contact handlers; see "Collision" in
     // docs/FORMATS.md): bipeds, infantry, chicken walkers and frames use the biped probes above; Jeeps (0x4e) ride
     // on wheel springs, Mounts (0x51) on four leg springs, hovertanks (0x4f) on a height-limited lift. Those three
@@ -132,6 +135,7 @@ private:
     void setupChassis(int type);
     void chassisStep(float dt);
     Mat4 bodyRotation() const;  // rotZ(roll) rotX(pitch) rotY(yaw)
+    void setBodyRotation(const Mat4& rotation);
     int chassis_ = kBiped;
     std::vector<Wheel> wheels_;
     float pitch_ = 0, roll_ = 0, pitchRate_ = 0, rollRate_ = 0;
@@ -140,7 +144,7 @@ private:
     float probeUp_ = 0, probeDown_ = 0;         // the wheel / leg probe segment above and below each point
     std::vector<int> rams_;
     void gatherContacts();
-    void applyContacts(float dt, const Vec3& fwd, const Vec3& right);
+    void applyContacts(float dt, const Vec3& fwd, const Vec3& right, const Vec3& up);
     int unitFilter() const;
     float radius();            // object +0x98
 
@@ -152,6 +156,7 @@ private:
     float yaw_ = 0, speed_ = 0, strafe_ = 0, vy_ = 0, frame_ = 0;
     float yawRate_ = 0;        // +0xf28
     float thrust_ = 0;         // +0x1070: jump thrust time left
+    float bootRelease_ = 0;    // +0x1098: time before the magnetic boots start pulling again
     float rate_ = 30.f;        // playback rate of the current one-shot / idle set (the ECY transition's rate)
     float vmaxWalk_ = 1, vmaxSkate_ = 1, walkLimit_ = 1;  // Movement x 6 km/h, Movement2 x 6 km/h, +0x10b4
     bool air_ = false, lockForward_ = false, skateReq_ = false;

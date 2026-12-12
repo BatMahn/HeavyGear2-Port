@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 
 #include "../net/net.h"
@@ -74,6 +75,84 @@ struct Camera {
     Vec3 forward() const { return {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)}; }
 };
 
+class MissionLoadingScreen {
+public:
+    explicit MissionLoadingScreen(AppContext& app) : app_(app) {
+        if (app_.offscreen || !app_.win) return;
+        Image empty, full;
+        if (!readImage("SBKLOADG.TGA", empty) || !readImage("SLOADNG2.TGA", full)) return;
+        empty_ = app_.r.createTexture(empty, false);
+        full_ = app_.r.createTexture(full, false);
+        if (empty_ < 0 || full_ < 0) return;
+        draw(0.f);
+        started_ = SDL_GetTicks();
+    }
+
+    bool finish(bool holdForAnimation) {
+        if (empty_ < 0 || full_ < 0) return true;
+        constexpr Uint64 durationMs = 2500;
+        constexpr float fillMs = 2400.f;
+        for (;;) {
+            SDL_Event event;
+            while (SDL_PollEvent(&event)) {
+                app_.joysticks.event(event);
+                if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+                    app_.quit = true;
+                    return false;
+                }
+            }
+            const Uint64 elapsed = holdForAnimation ? SDL_GetTicks() - started_ : durationMs;
+            draw(std::min(1.f, float(elapsed) / fillMs));
+            if (elapsed >= durationMs) break;
+            SDL_Delay(16);
+        }
+        app_.r.setOverlay({});
+        return true;
+    }
+
+private:
+    bool readImage(const char* name, Image& image) const {
+        Bytes bytes;
+        return app_.fs.read(name, bytes) && decodeImage(bytes, name, image);
+    }
+
+    void draw(float fill) {
+        int width = 0, height = 0;
+        if (!SDL_GetWindowSizeInPixels(app_.win, &width, &height) || width <= 0 || height <= 0) return;
+        const float size = 256.f * std::min(width / 640.f, height / 480.f);
+        const float x = (width - size) * 0.5f, y = (height - size) * 0.5f;
+        std::vector<Vertex> verts;
+        std::vector<DrawBatch> batches;
+        auto addQuad = [&](int texture, float left, float right) {
+            batches.push_back({texture, uint32_t(verts.size()), 6, true});
+            for (int corner : {0, 1, 2, 0, 2, 3}) {
+                const float u = corner == 0 || corner == 3 ? left : right;
+                const float v = corner >= 2 ? 1.f : 0.f;
+                Vertex vertex{};
+                vertex.pos[0] = x + size * u;
+                vertex.pos[1] = y + size * v;
+                vertex.uv[0] = u;
+                vertex.uv[1] = v;
+                std::fill_n(vertex.color, 4, uint8_t(255));
+                verts.push_back(vertex);
+            }
+        };
+        addQuad(empty_, 0.f, 1.f);
+        if (fill > 0.f) {
+            // The lightning bolt spans these columns in the disc's 256-pixel textures.
+            addQuad(full_, 64.f / 256.f, (64.f + 126.f * fill) / 256.f);
+        }
+        app_.r.setOverlay(verts, batches);
+        FrameParams frame;
+        frame.clearColor = Vec3(0, 0, 0);
+        if (app_.r.beginFrame(frame)) app_.r.endFrame();
+    }
+
+    AppContext& app_;
+    int empty_ = -1, full_ = -1;
+    Uint64 started_ = 0;
+};
+
 }  // namespace
 
 bool writePngFile(const std::string& path, const std::vector<uint8_t>& rgba, int w, int h) { return writePNG_(path, rgba, w, h); }
@@ -117,6 +196,7 @@ MissionResult runMission(AppContext& app, const MissionSetup& setup, const TestO
 
 static MissionResult play(AppContext& app, const MissionSetup& setup, const TestOptions& T) {
     MissionResult res;
+    MissionLoadingScreen loading(app);
     FileSystem& fs = app.fs;
     Renderer& r = app.r;
     const bool offscreen = app.offscreen;
@@ -147,6 +227,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 break;
             }
         if (user < 0) return;
+        // The arena's user marker can be neutral. Instant Action creates the user on team 1.
+        if (instant) m.objects[size_t(user)].team = 100;
         if (localTeam >= 0) m.objects[size_t(user)].team = 100 + localTeam;
         Bytes g;
         if (setup.player.chassis >= 0 && masterGear(fs, setup.player.chassis, g)) m.objects[size_t(user)].defIndex = m.addDef(g.data(), g.size());
@@ -209,20 +291,97 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             for (int k = 0; k < 3; k++) out[k] = float(m->objects[size_t(unit)].pos[k]);
             return true;
         }
+        bool unitOrientation(int unit, float degrees[3]) override {
+            Vec3 angles;
+            if (pl && unit == player && pl->active()) {
+                angles = {pl->yaw(), pl->pitch(), pl->roll()};
+            } else if (!ai || !ai->orientation(unit, angles)) {
+                Vec3 right, up, back;
+                if (scene && scene->objectAxis(unit, 0, right) && scene->objectAxis(unit, 1, up) &&
+                    scene->objectAxis(unit, 2, back)) {
+                    // Invert the Rz(roll) * Rx(pitch) * Ry(yaw) placement. At vertical pitch either yaw/roll pair
+                    // giving this same right axis works. Use zero roll.
+                    const float flat = std::hypot(back.x, back.z);
+                    angles.y = std::atan2(-back.y, flat);
+                    if (flat > 1e-6f) {
+                        angles.x = std::atan2(back.x, back.z);
+                        angles.z = std::atan2(right.y, up.y);
+                    } else {
+                        angles.x = std::atan2(-right.z, right.x);
+                    }
+                } else {
+                    if (unit < 0 || size_t(unit) >= m->objects.size()) return false;
+                    for (int k = 0; k < 3; ++k) degrees[k] = float(m->objects[size_t(unit)].rot[k]);
+                    return true;
+                }
+            }
+            degrees[0] = angles.x / kDeg;
+            degrees[1] = angles.y / kDeg;
+            degrees[2] = angles.z / kDeg;
+            return true;
+        }
+        bool focusInView(int viewer, int target, float distance) override {
+            if (!scene || distance > (ai ? ai->visibilityRange(viewer) : 250.f)) return false;
+            if (pl && pl->space) return true;
+            // FUN_10053a20 sight line from the viewer's eye to the focus unit, through terrain and scenery.
+            Vec3 eye, point;
+            if (!scene->objectPosition(viewer, eye) || !scene->objectPosition(target, point)) return false;
+            eye.y += 3.f;
+            point.y += 3.f;
+            scene->frameWorld(viewer, "pov", eye);
+            const Vec3 delta = point - eye;
+            const float span = std::max({std::fabs(delta.x), std::fabs(delta.y), std::fabs(delta.z)});
+            if (span > 300.f) return false;
+            if (span <= 4.f) return true;
+            if (scene->terrainRay(eye, point) < 1.f) return false;
+            float fraction;
+            const int hit = scene->raycast(eye, point, viewer, fraction);
+            return hit < 0 || hit == target;
+        }
         const Scene* scene = nullptr;
         AiSystem* ai = nullptr;
         Combat* combat = nullptr;
         int player = -1;
+        int userTarget = -1;
         bool control = true;
         std::vector<std::pair<std::string, int>> squadPilots;  // name, gear object (the campaign roster's squad list)
+        bool squadAtCheckpoint(const float position[3], float radius) override {
+            if (ScriptWorld::squadAtCheckpoint(position, radius)) return true;
+            return std::any_of(squadPilots.begin(), squadPilots.end(), [&](const auto& pilot) {
+                return unitAtCheckpoint(pilot.second, position, radius, true);  // FUN_100d1320 includes altitude.
+            });
+        }
+        int closestUserSquadMember(const float position[3]) override {
+            int nearest = -1;
+            float best = 1e30f;
+            auto consider = [&](int object) {
+                float at[3];
+                if (!isAlive(object) || !unitPosition(object, at)) return;
+                const float distance = std::max({std::fabs(at[0] - position[0]), std::fabs(at[1] - position[1]),
+                                                 std::fabs(at[2] - position[2])});
+                if (distance < best) {
+                    best = distance;
+                    nearest = object;
+                }
+            };
+            consider(player);
+            for (const auto& pilot : squadPilots) consider(pilot.second);
+            return nearest;
+        }
         bool rosterOff = false;  // network play or instant action (+0x1b / +0x2a): FUN_100842e0 keeps no status
+        int squadPilot(const std::string& name) const {
+            const std::string key = lower(name);
+            for (const auto& [pilot, object] : squadPilots)
+                if (lower(pilot) == key) return object;
+            return -1;
+        }
         int pilotStatus(const std::string& name) override {
             // FUN_100842e0: per squad pilot, the gear's alive flag (+8) false or going down (+0xc10) -> -1, ejected
             // (+0xc11) -> 1, else 0; FUN_10084170 then finds the pilot by (lower-case) name
             if (rosterOff || !combat) return 0;
-            for (auto& [n, obj] : squadPilots)
-                if (lower(n) == lower(name)) return combat->ejected(obj) ? 1 : !combat->alive(obj) ? -1 : 0;
-            return 0;
+            const int object = squadPilot(name);
+            if (object < 0) return 0;
+            return combat->ejected(object) ? 1 : !combat->alive(object) ? -1 : 0;
         }
         bool isAlive(int unit) override {
             if (unit < 0 || (scene && scene->objectHidden(unit))) return false;
@@ -246,7 +405,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             size_t idx = 0;
             int patrolNode = -1;
             Vec3 pos;
-            float yaw = 0, speed = 40.f, topSpeed = 0, pause = 0;
+            float yaw = 0, pitch = 0, roll = 0;
+            float speed = 40.f, topSpeed = 0, pause = 0;
             bool asleep = false, pathFollow = false, autopilot = false;
         };
         std::map<int, Flyer> flyers;
@@ -268,6 +428,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 }
             }
             return &f;
+        }
+        void setUnitOrderFlags(int u, uint32_t flags) override {
+            if (ai && u >= 0) ai->setScriptOrderFlags(u, flags);
         }
         void unitSleep(int u, bool on) override {
             if (Flyer* f = scriptedFlyer(u)) f->asleep = on;
@@ -384,12 +547,21 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             out[0] = externalView && *externalView;
             out[1] = (pl && u == player) ? pl->postureCode() : 1;
             out[2] = combat && combat->activeSensors(u);
+            if (u == player && u >= 0 && userTarget >= 0 && size_t(userTarget) < m->objects.size() && isAlive(userTarget)) {
+                // GetUnitStatus (FUN_100d6850): distinguish friendly and opposing targets, including structures.
+                const int targetTeam = m->objects[size_t(userTarget)].team;
+                out[3] = targetTeam == m->objects[size_t(u)].team;
+                out[4] = targetTeam >= 100 && !out[3];
+            }
         }
         void lockForwardStick(int u, bool on) override { if (pl && u == player) pl->lockForward(on); }
         void setHitpoints(int u, int hp) override { if (combat) combat->setHitpoints(u, float(hp)); }
         void setInvincible(int u, bool on) override { if (combat) combat->setInvincible(u, on); }
         Scene* sceneRW = nullptr;
-        int unitRelation(int u, int ref) override { return ai ? ai->relation(u, ref) : -1; }
+        int unitRelation(int u, int ref) override {
+            if (const char* name = campaignPilotName(ref)) return squadPilot(name);
+            return ai ? ai->relation(u, ref) : -1;
+        }
         void unitCommand(int u, const std::string& c, float a, float b, float cc, float d, const std::string& str) override {
             if (c == "water") {
                 if (sceneRW) sceneRW->setWaterLevel(a);
@@ -397,24 +569,31 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (combat) combat->kill(u);
                 if (verbose && scene && u >= 0 && scene->objectHidden(u)) SDL_Log("[script] InstantDeath removed unit %d", u);
             } else if (c == "teleport") {
+                // Gear placement clears linear velocity in FUN_10056690 and FUN_10056810.
                 if (pl && u == player) {
                     const float altitude = sceneRW && sceneRW->hasTerrain() ? sceneRW->groundHeight(a, cc) : b;
+                    pl->halt();
                     pl->teleport(Vec3(a, altitude, cc));
                 } else if (Flyer* f = scriptedFlyer(u)) {
                     f->pos = Vec3(a, b, cc);
                     f->patrolNode = -1;
-                    if (sceneRW) sceneRW->setObjectPose(u, f->pos, f->yaw, -1, 0.f);
-                } else if (ai) ai->teleport(u, Vec3(a, b, cc));
-            } else if (c == "face") {
-                if (pl && u == player) {
-                    Vec3 d = Vec3(a, b, cc) - pl->position();
-                    if (d.x * d.x + d.z * d.z > 0.01f) pl->setYaw(std::atan2(-d.x, -d.z));
-                } else if (Flyer* f = scriptedFlyer(u)) {
-                    const Vec3 d = Vec3(a, b, cc) - f->pos;
-                    if (std::hypot(d.x, d.z) > 0.1f) f->yaw = std::atan2(-d.x, -d.z);
-                    if (sceneRW) sceneRW->setObjectPose(u, f->pos, f->yaw, -1, 0.f);
+                    if (sceneRW) sceneRW->setObjectPose(u, f->pos, f->yaw, -1, 0.f, f->pitch, f->roll);
                 } else if (ai) {
-                    ai->face(u, Vec3(a, b, cc));
+                    ai->command(u, "fullStop", 0, 0, 0, {});
+                    ai->teleport(u, Vec3(a, b, cc));
+                }
+            } else if (c == "orient") {
+                const float yaw = a * kDeg, pitch = b * kDeg, roll = cc * kDeg;
+                if (pl && u == player) {
+                    pl->setYaw(yaw);
+                    pl->setTilt(pitch, roll);
+                } else if (Flyer* f = scriptedFlyer(u)) {
+                    f->yaw = yaw;
+                    f->pitch = pitch;
+                    f->roll = roll;
+                    if (sceneRW) sceneRW->setObjectPose(u, f->pos, yaw, -1, 0.f, pitch, roll);
+                } else if (ai) {
+                    ai->setOrientation(u, yaw, pitch, roll);
                 }
             } else if (c == "fullStop" && pl && u == player) {
                 pl->halt();
@@ -520,9 +699,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         if (!setup.net) combat.setActiveSensors(player.object(), false);
     }
     auto applyGearChoice = [&](int object, const GearChoice& gear) {
-        if (!gear.weapons.empty()) combat.setLoadout(object, gear.weapons, setup.net ? nullptr : &gear.startingAmmo);
         if (gear.armor > 0) combat.setStats(object, gear.armor, gear.fireControl);
         if (gear.hasSystems) combat.setSystems(object, gear.sensors, gear.maneuver, gear.perks, gear.flaws);
+        if (gear.hasLoadout || !gear.weapons.empty()) combat.setLoadout(object, gear.weapons, &gear.startingAmmo);
     };
     combat.multiplayer = setup.net != nullptr;
     combat.friendlyFire = !teamMatch || setup.net->friendlyFire;
@@ -622,6 +801,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     };
     fhost.recycle = [&](int o) {
         if (getenv("HG2_FOUNTDBG")) SDL_Log("fountain: unit %d recycled", o);
+        // FUN_1005d879 signals the live unit's script before the generator reclaims it.
+        scripts.unitSignal(o, EV_FOUNTAIN_RECYCLED);
         scene.hideObject(o), ai.sleep(o, true);
     };
     fhost.alive = [&](int o) { return combat.alive(o) && !scene.objectHidden(o); };
@@ -816,7 +997,12 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 ia[i].respawnAt = iaClock() + 2.0;
             } else if (iaClock() > ia[i].respawnAt) {
                 ia[i].respawnAt = -1;
-                iaPlace(i);  // no clear point: it comes back where it fell
+                if (!iaPlace(i)) {
+                    // Retail leaves the gear at its wreck if every spawn point is occupied. Rebuilding the
+                    // AI reads the mission record, which otherwise still has the previous spawn coordinates.
+                    Vec3 wreck;
+                    if (ai.position(idx, wreck)) placeAt(idx, wreck, placedYaw(idx));
+                }
                 scene.clearDamage(idx);
                 ai.respawn(idx);
                 const MissionObject& mo = scene.mission().objects[size_t(idx)];
@@ -925,8 +1111,10 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     auto drainCombatEvents = [&]() {
         for (auto& n : combat.nearShots) ai.nearMiss(n.victim, n.shooter);
         combat.nearShots.clear();
+        std::set<int> damageEvents;
         for (auto& h : combat.hits) {
             ai.hitBy(h.victim, h.shooter);
+            if (h.damageEvent) damageEvents.insert(h.victim);
             if (h.level >= 2) {  // flinch (light hits only now and then)
                 if (h.victim == player.object()) player.hitReaction(h.level);
                 else if (h.level >= 3 || rand() % 3 == 0) ai.hitReaction(h.victim, h.level);
@@ -938,6 +1126,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             if (h.shooter == player.object()) scripts.unitSignal(h.victim, EV_HIT_BY_USER);
             scripts.unitSignal(h.victim, h.level);  // 2 light, 3 medium, 4 heavy damage (FUN_10058fd0)
         }
+        // FUN_100b9fe0 raises event 28 once per damaged unit per brain update, alongside its damage level.
+        for (int victim : damageEvents) scripts.unitSignal(victim, EV_ANY_DAMAGE);
         combat.hits.clear();
         combat.damaged.clear();
         for (int obj : combat.destroyed) {
@@ -980,7 +1170,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     auto viewCamera = [&](Vec3& eye, Vec3& at, Vec3& up) {
         up = Vec3(0, 1, 0);
         if (external) {
-            player.chaseCamera(eye, at, camPitch, camOrbit, camZoom);
+            up = player.chaseCamera(eye, at, camPitch, camOrbit, camZoom);
             if (!scene.hasTerrain()) return;
             // FUN_1007c070: 16 samples from the sphere centre to the eye, each wanting the ground below it by a
             // clearance growing 0.1375 x the view's near half-height (taken as 0.75) a sample; the eye is raised by the
@@ -1165,8 +1355,16 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         float s = std::max(1.f, float(H) / 720.f);
         w = 320 * s, h = 40 * s, x = W * 0.5f - w * 0.5f, y = H * 0.42f + float(i) * 52 * s;
     };
+    auto pauseItemAt = [&](float px, float py) {
+        for (int i = 0; i < int(std::size(kPauseItems)); ++i) {
+            float x, y, w, h;
+            pauseItemRect(i, x, y, w, h);
+            if (px >= x && px < x + w && py >= y && py < y + h) return i;
+        }
+        return -1;
+    };
     // FUN_10114210 accepts the object the reticle ray hit separately from the radar contact lists.
-    int userTarget = -1;
+    int& userTarget = world.userTarget;
     bool opticalTarget = false;
     auto selectTarget = [&](int object, bool optical = false) {
         userTarget = object, opticalTarget = optical;
@@ -1197,9 +1395,12 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         std::sort(l.begin(), l.end());
         return l;
     };
+    auto canUseTargeting = [&]() {
+        const int user = player.object();
+        return player.active() && combat.alive(user) && combat.sensorsOk(user) && !combat.radarJammed(user);
+    };
     auto pickTarget = [&]() {  // Target At Reticle
-        if (!player.active() || !combat.alive(player.object())) return;
-        if (combat.radarJammed(player.object())) return;
+        if (!canUseTargeting()) return;
         Vec3 eye, dir;
         reticleRay(eye, dir);
         const Vec3 end = eye + dir * 800.f;
@@ -1208,7 +1409,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         if (visibleTarget(object) && fraction <= scene.terrainRay(eye, end)) selectTarget(object, true);
     };
     auto cycleTarget = [&](int step, bool friendly) {  // Target Cycle (+1) / Previous Target (-1); 0: the first (nearest)
-        if (!player.active() || combat.radarJammed(player.object())) return;
+        if (!canUseTargeting()) return;
         auto l = contacts(friendly);
         if (l.empty()) return;
         const int count = int(l.size());
@@ -1219,12 +1420,21 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     };
     auto validateTarget = [&]() {
         if (userTarget < 0) return;
-        if (!player.active() || !combat.alive(player.object()) || combat.radarJammed(player.object()) || !visibleTarget(userTarget)) {
+        if (!canUseTargeting() || !visibleTarget(userTarget)) {
             selectTarget(-1);
             return;
         }
         const bool friendly = scene.mission().objects[size_t(userTarget)].team == userTeam;
         if (!opticalTarget && !targetable(userTarget, friendly)) selectTarget(-1);
+    };
+    int previousScriptTarget = -1;
+    auto updateScripts = [&](float dt) {
+        validateTarget();
+        // FUN_100b9fe0 raises event 27 when the player's selected-target flag becomes set.
+        if (userTarget >= 0 && userTarget != previousScriptTarget)
+            scripts.unitSignal(userTarget, EV_USER_TARGETED);
+        previousScriptTarget = userTarget;
+        scripts.update(dt);
     };
     auto canOrderAttack = [&](int object) {
         return targetable(object, false) || (opticalTarget && object == userTarget && visibleTarget(object) &&
@@ -1433,7 +1643,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (distance <= 0.01f || step <= 0.f) continue;
                 if (std::hypot(delta.x, delta.z) > 0.01f) f.yaw = std::atan2(-delta.x, -delta.z);
                 f.pos = distance <= step ? target : f.pos + delta * (step / distance);
-                scene.setObjectPose(obj, f.pos, f.yaw, -1, 0.f);
+                scene.setObjectPose(obj, f.pos, f.yaw, -1, 0.f, f.pitch, f.roll);
                 if (getenv("HG2_AUTODBG") && distance <= step)
                     SDL_Log("aircraft %d patrol reached node %d at %.1f,%.1f,%.1f", obj, f.patrolNode, f.pos.x, f.pos.y, f.pos.z);
                 continue;
@@ -1456,7 +1666,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 f.pos = f.pts[f.idx++];
                 step -= len;
             }
-            scene.setObjectPose(obj, f.pos, f.yaw, -1, 0.f);
+            scene.setObjectPose(obj, f.pos, f.yaw, -1, 0.f, f.pitch, f.roll);
             if (f.idx == f.pts.size()) {
                 f.pts.clear();
                 f.idx = 0;
@@ -2154,8 +2364,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             Vec3 p;
             if (!scene.objectPosition(marker.object, p)) continue;
             if (scene.hasTerrain()) p.y = scene.groundHeight(p.x, p.z);
-            if (netSpawnSafe(p)) spawnPoints.push_back({p, float(scene.mission().objects[size_t(marker.object)].rot[0]) * kDeg,
-                                                       teamMatch ? marker.team - 1 : -1});
+            if (netSpawnSafe(p)) spawnPoints.push_back({p, placedYaw(marker.object), teamMatch ? marker.team - 1 : -1});
         }
         // All peers start from the same permutation, including across C++ standard libraries.
         std::mt19937 permutation(net->seed);
@@ -2224,6 +2433,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             r->body.space = space;
             r->gear = {np.gear.chassis, np.gear.weapons, np.gear.armor, np.gear.fireControl, np.gear.hasSystems,
                        np.gear.sensors, np.gear.maneuver, np.gear.perks, np.gear.flaws};
+            r->gear.hasLoadout = np.gear.hasLoadout;
+            r->gear.startingAmmo = np.gear.startingAmmo;
             resetNetworkGear(r->body, r->gear, true);
             if (audio) r->body.audio = audio;
             r->body.particles = &particles;
@@ -2555,7 +2766,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             fountainStep(1.f / 30.f);
             iaStep();
             drainCombatEvents();
-            scripts.update(1.f / 30.f);
+            updateScripts(1.f / 30.f);
             if (f % 600 == 0 && getenv("HG2_AIDBG")) ai.dump();
             if (f % (driveTo ? 30 : 300) == 0 && (T.navDrive || driveTo || !T.inputScript.empty()))
                 printf("t=%5.1f pos %.0f,%.0f y %.1f v %.1f ctl %d posture %d nav %d %s | %s\n", scripts.time(), player.position().x,
@@ -2638,6 +2849,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         return finish(world.endCode == 1 ? MissionResult::Success : world.endCode == 2 ? MissionResult::Alternate
                                                                     : world.endCode == 0 ? MissionResult::Failure : MissionResult::Aborted);
     }
+    // Let a live network match enter play as soon as its arena is ready.
+    if (!loading.finish(!setup.net)) return finish(MissionResult::Quit);
     SDL_Window* win = app.win;
     SDL_SetWindowRelativeMouseMode(win, true);
     PlayerInput edge;  // one-shot actions gathered from key presses
@@ -2781,20 +2994,20 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                     else pauseHover = (pauseHover + (up ? 2 : 1)) % 3;
                 } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                     pauseMouseX = ev.motion.x * SDL_GetWindowPixelDensity(win), pauseMouseY = ev.motion.y * SDL_GetWindowPixelDensity(win);
-                    pauseHover = -1;
-                    for (int i = 0; i < 3; i++) {
-                        float x, y, w, h;
-                        pauseItemRect(i, x, y, w, h);
-                        if (pauseMouseX >= x && pauseMouseX < x + w && pauseMouseY >= y && pauseMouseY < y + h) pauseHover = i;
-                    }
-                } else if ((ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT && pauseHover >= 0) ||
-                           (ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) && pauseHover >= 0) ||
-                           (joystick && cmd(Cmd::Jump) && pauseHover >= 0)) {
-                    if (pauseHover == 0) setPaused(false);
-                    else if (pauseHover == 1) {
+                    pauseHover = pauseItemAt(pauseMouseX, pauseMouseY);
+                } else {
+                    int action = -1;
+                    if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT) {
+                        const float scale = SDL_GetWindowPixelDensity(win);
+                        pauseMouseX = ev.button.x * scale, pauseMouseY = ev.button.y * scale;
+                        action = pauseHover = pauseItemAt(pauseMouseX, pauseMouseY);
+                    } else if ((ev.type == SDL_EVENT_KEY_DOWN && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER)) ||
+                               (joystick && cmd(Cmd::Jump))) action = pauseHover;
+                    if (action == 0) setPaused(false);
+                    else if (action == 1) {
                         SDL_SetWindowRelativeMouseMode(win, false);
                         return finish(MissionResult::Aborted);
-                    } else {
+                    } else if (action == 2) {
                         app.quit = true;
                         return finish(MissionResult::Quit);
                     }
@@ -3008,7 +3221,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             }
             continue;
         }
-        scripts.update(dt);
+        updateScripts(dt);
         if (mapOpen && (!scripts.tacticalAccess || (strategic && !strategicMapAccess))) setMapOpen(false);
         if (scripts.cinematic.active || scripts.cinematicMode || !world.control || !combat.alive(player.object())) {
             if (mapOpen) setMapOpen(false);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace hg2 {
 
@@ -49,6 +50,13 @@ int ScriptWorld::teamOf(int unit) {
     if (unit < 0 || size_t(unit) >= unitTeams.size()) return -1;
     int t = unitTeams[size_t(unit)];
     return t >= 99 ? t - 99 : t;
+}
+
+const char* ScriptWorld::campaignPilotName(int ref) {
+    // FUN_100b47c0 resolves the named references through table 0x1015eff8.
+    static constexpr const char* names[] = {"Bray", "Kage", "Mailliaux", "Nulf", "ONeil", "Pinter",
+                                            "Pulciano", "Sobec", "Temple", "Vesping", "Wallis"};
+    return ref >= 7 && ref <= 0x11 ? names[ref - 7] : nullptr;
 }
 
 ScriptSystem::ScriptSystem(const FileSystem& fs, ScriptWorld& world) : fs_(fs), world_(world) {
@@ -164,6 +172,7 @@ bool ScriptSystem::load(const Mission& m, std::string* err) {
     }
     for (auto& o : objectives) o = Objective{};
     for (auto& c : checkpoints) c = Checkpoint{};
+    nextCheckpointCheck_ = time_;
     tacticalAccess = true;
     selectedCheckpoint = -1;
     cinematicMode = false;
@@ -190,10 +199,13 @@ void ScriptSystem::attachScript(const std::string& file, int unit) {
 
 void ScriptSystem::detachScripts(int unit) {
     if (unit < 0) return;
+    for (auto& c : checkpoints)
+        if (c.recipient == unit) c.reachSignal = -1;
     for (auto& i : vms_)
         if (i.unit == unit) {
             ScriptVM* v = i.vm.get();
             timers_.erase(std::remove_if(timers_.begin(), timers_.end(), [&](const Timer& t) { return t.vm == v; }), timers_.end());
+            focus_.erase(v);
             if (fade.vm == v) fade.vm = nullptr;
         }
     vms_.erase(std::remove_if(vms_.begin(), vms_.end(), [&](const Instance& i) { return i.unit == unit; }), vms_.end());
@@ -224,6 +236,27 @@ void ScriptSystem::worldSignal(int sig) {
 }
 
 namespace {
+float cameraTravelTime(const MissionPath& path, float speed) {
+    if (!(speed > 0)) return std::numeric_limits<float>::infinity();
+    // FUN_1007b840 creates keys at 10 ticks per meter of path. FUN_1007d2d0 divides
+    // the supplied speed by the horizontal magnitude of the first key's tangent.
+    double length = 0;
+    double horizontalSpeed = 0.1;
+    for (size_t i = 1; i < path.points.size(); ++i) {
+        const auto& from = path.points[i - 1];
+        const auto& to = path.points[i];
+        const double dx = to[0] - from[0], dy = to[1] - from[1], dz = to[2] - from[2];
+        const double step = std::hypot(dx, dy, dz);
+        length += step;
+        if (i == 1) {
+            const double keys = std::max(1.0, std::floor(step * 10.0));
+            horizontalSpeed = std::max(0.1, std::hypot(dx, dz) / keys);
+        }
+    }
+    const double keys = std::max(1.0, std::floor(length * 10.0));
+    return float(keys * horizontalSpeed / speed);
+}
+
 void samplePath(const MissionPath& p, float f, float out[3]) {
     const auto& pts = p.points;
     if (pts.empty()) {
@@ -247,7 +280,8 @@ void samplePath(const MissionPath& p, float f, float out[3]) {
 }
 }  // namespace
 
-bool ScriptSystem::startCinematic(int kind, const std::string& path, int endSig, int skipSig, float duration) {
+bool ScriptSystem::startCinematic(int kind, const std::string& path, int endSig, int skipSig, float duration, float eyeSpeed,
+                                  const MissionPath* lookPath, float lookSpeed) {
     if (endSig > 0x3f) endSig = -1;
     if (skipSig > 0x3f) skipSig = -1;
     const MissionPath* p = mission_ ? mission_->path(path) : nullptr;
@@ -264,7 +298,10 @@ bool ScriptSystem::startCinematic(int kind, const std::string& path, int endSig,
     cinematic = Cinematic{};
     cinematic.active = true, cinematic.kind = kind, cinematic.path = p;
     cinematic.endSig = endSig, cinematic.skipSig = skipSig;
-    cinematic.duration = duration > 0 ? duration : 5.f;
+    cinematic.eyeTravelTime = cameraTravelTime(*p, eyeSpeed);
+    cinematic.lookPath = lookPath;
+    cinematic.lookTravelTime = lookPath ? cameraTravelTime(*lookPath, lookSpeed) : 0.f;
+    cinematic.duration = duration > 1e-5f ? duration : std::max(cinematic.eyeTravelTime, cinematic.lookTravelTime);
     if (verbose) {
         const float* first = p->points.empty() ? p->anchor : p->points.front().data();
         const float* last = p->points.empty() ? p->anchor : p->points.back().data();
@@ -276,7 +313,7 @@ bool ScriptSystem::startCinematic(int kind, const std::string& path, int endSig,
 
 bool ScriptSystem::cinematicCamera(float eye[3], float at[3]) {
     if (!cinematic.active || !cinematic.path) return false;
-    float f = cinematic.t / cinematic.duration;
+    float f = cinematic.t / cinematic.eyeTravelTime;
     samplePath(*cinematic.path, f, eye);
     float u[3];
     if (cinematic.lookUnit >= 0 && world_.unitPosition(cinematic.lookUnit, u)) {
@@ -284,7 +321,7 @@ bool ScriptSystem::cinematicCamera(float eye[3], float at[3]) {
     } else if (cinematic.hasLookPoint) {
         for (int k = 0; k < 3; k++) at[k] = cinematic.lookPoint[k];
     } else if (cinematic.lookPath) {
-        samplePath(*cinematic.lookPath, f, at);
+        samplePath(*cinematic.lookPath, cinematic.t / cinematic.lookTravelTime, at);
     } else {
         samplePath(*cinematic.path, std::min(1.f, f + 0.05f), at);
         if (std::fabs(at[0] - eye[0]) + std::fabs(at[2] - eye[2]) < 0.1f) at[0] += 1.f;
@@ -330,6 +367,33 @@ bool ScriptSystem::checkpointPosition(int id, float out[3]) {
     return true;
 }
 
+bool ScriptWorld::unitAtCheckpoint(int unit, const float position[3], float radius, bool includeAltitude) {
+    float at[3];
+    if (!isAlive(unit) || !unitPosition(unit, at)) return false;
+    const float altitude = includeAltitude ? std::fabs(at[1] - position[1]) : 0.f;
+    return std::max({std::fabs(at[0] - position[0]), altitude, std::fabs(at[2] - position[2])}) < radius;
+}
+
+bool ScriptWorld::squadAtCheckpoint(const float position[3], float radius) {
+    // FUN_10107600 checks the player in the horizontal plane before searching the squad.
+    return unitAtCheckpoint(playerUnit(), position, radius, false);
+}
+
+void ScriptSystem::updateCheckpoints() {
+    if (time_ < nextCheckpointCheck_ || !world_.userAlive()) return;
+    // FUN_101076c0 checks every active slot on a three-second clock, including those not selected.
+    nextCheckpointCheck_ = time_ + 3.f;
+    for (int id = 0; id < 26; ++id) {
+        Checkpoint& c = checkpoints[id];
+        if (!c.active || c.reachSignal <= 0 || c.radius <= 0.f) continue;
+        if (!world_.squadAtCheckpoint(c.pos, c.radius)) continue;
+        const int signal = c.reachSignal;
+        c.reachSignal = -1;
+        if (c.recipient >= 0) unitSignal(c.recipient, signal);
+        else missionSignal(signal);
+    }
+}
+
 bool ScriptSystem::addNavPoint(float x, float y, float z) {
     // Use free slots at the end of the table so scripted checkpoints keep their IDs.
     for (int i = 25; i >= 0; --i) {
@@ -368,26 +432,38 @@ void ScriptSystem::stepCheckpoint(int dir) {
 void ScriptSystem::update(float dt) {
     dt_ = dt;
     time_ += dt;
+    updateCheckpoints();
     if (fade.active && (fade.t += dt) >= fade.time) {
         fade.active = false;
         fadeHold_ = !fade.in;  // stays black after a fade out
         if (fade.signal >= 0 && fade.vm) fade.vm->signal(fade.signal);
     }
     // FUN_10093490 broadcasts the current camera's end signal once through WorldSignal (FUN_100bc7e0).
-    if (cinematic.active && !cinematic.finished && (cinematic.t += dt) >= cinematic.duration) {
-        cinematic.finished = true, cinematic.t = cinematic.duration;
+    if (cinematic.active) cinematic.t += dt;
+    if (cinematic.active && !cinematic.finished && cinematic.t >= cinematic.duration) {
+        cinematic.finished = true;
         if (verbose) SDL_Log("[script] camera finished (end signal %d)", cinematic.endSig);
         if (cinematic.endSig >= 0) worldSignal(cinematic.endSig);
     }
-    // focus notification: event 23 on the watching script when its focus unit comes within range
+    // FUN_100b9980 / FUN_100b9fe0 track proximity and visibility separately.
     for (auto& [vm, f] : focus_) {
-        if (f.target < 0 || f.range <= 0 || vm->terminated()) continue;
+        const int viewer = vm->owner();
+        if (f.target < 0 || viewer < 0 || vm->terminated()) continue;
         float a[3], b[3];
-        if (vm->owner() < 0 || !world_.unitPosition(vm->owner(), a) || !world_.unitPosition(f.target, b)) continue;
-        float dx = a[0] - b[0], dz = a[2] - b[2];
-        bool in = dx * dx + dz * dz <= f.range * f.range;
+        int target = -1;
+        if (world_.isAlive(f.target) && world_.unitPosition(viewer, a))
+            target = f.squad ? world_.closestUserSquadMember(a) : f.target;
+        const bool haveTarget = target >= 0 && world_.unitPosition(target, b);
+        // FUN_100b9980 uses the largest axis separation (FUN_100b5ce0), including altitude.
+        const float distance = haveTarget ? std::max({std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[2] - b[2])}) : 0.f;
+        const bool in = haveTarget && f.range > 0 && distance <= f.range;
         if (in != f.inside) vm->signal(in ? 23 : 25);  // focus entered / left the range
         f.inside = in;
+        if (vm->handlesEvent(24) || vm->handlesEvent(26)) {
+            const bool seen = haveTarget && world_.focusInView(viewer, target, distance);
+            if (seen != f.seen) vm->signal(seen ? 24 : 26);  // focus gained / lost line of sight
+            f.seen = seen;
+        }
     }
     for (size_t k = 0; k < timers_.size();) {
         if (timers_[k].at <= time_) {
@@ -481,10 +557,8 @@ void ScriptSystem::bindBuiltins() {
     // Wallis), or the name is given; the result is 0 when that pilot's roster status (FUN_10084170 after
     // FUN_100842e0) is > 0 - ejected - and 1 otherwise, also with no campaign roster (single missions, network)
     V::bind("IsPilotAlive", 0, [](V&, const uint8_t* t, ScriptValue& r) {
-        static const char* names[11] = {"Bray", "Kage", "Mailliaux", "Nulf", "ONeil", "Pinter",
-                                        "Pulciano", "Sobec", "Temple", "Vesping", "Wallis"};
-        int slot = argI(t, 4);
-        int status = slot > 6 && slot < 0x12 ? g_sys->world().pilotStatus(names[slot - 7 > 10 ? 0 : slot - 7]) : 0;
+        const char* name = ScriptWorld::campaignPilotName(argI(t, 4));
+        const int status = name ? g_sys->world().pilotStatus(name) : 0;
         r.setInt(status > 0 ? 0 : 1);
     });
     V::bind("IsPilotAlive", 1, [](V& vm, const uint8_t* t, ScriptValue& r) {
@@ -545,25 +619,27 @@ void ScriptSystem::bindBuiltins() {
         if (g_sys->verbose) SDL_Log("[script] camera back to the user");
     });
     V::bind("ControlCamera", 1, [](V& vm, const uint8_t* t, ScriptValue&) {
-        g_sys->startCinematic(3, vm.strings().get(argI(t, 0x10)), argI(t, 0xc), argI(t, 8), argF(t, 4));
+        g_sys->startCinematic(3, vm.strings().get(argI(t, 0x10)), argI(t, 0xc), argI(t, 8), argF(t, 4), argF(t, 0x14));
     });
     V::bind("ControlCamera", 2, [](V& vm, const uint8_t* t, ScriptValue&) {
-        if (g_sys->startCinematic(2, vm.strings().get(argI(t, 0x1c)), argI(t, 0xc), argI(t, 8), argF(t, 4))) {
+        if (g_sys->startCinematic(2, vm.strings().get(argI(t, 0x1c)), argI(t, 0xc), argI(t, 8), argF(t, 4), argF(t, 0x20))) {
             auto& c = g_sys->cinematic;
             c.hasLookPoint = true, c.lookPoint[0] = argF(t, 0x18), c.lookPoint[1] = argF(t, 0x14), c.lookPoint[2] = argF(t, 0x10);
         }
     });
     V::bind("ControlCamera", 3, [](V& vm, const uint8_t* t, ScriptValue&) {
-        if (g_sys->startCinematic(4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4)))
+        if (g_sys->startCinematic(4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4), argF(t, 0x18)))
             g_sys->cinematic.lookUnit = unitName(vm, t, 0x10);
     });
     V::bind("ControlCamera", 4, [](V& vm, const uint8_t* t, ScriptValue&) {
-        if (g_sys->startCinematic(4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4)))
+        if (g_sys->startCinematic(4, vm.strings().get(argI(t, 0x14)), argI(t, 0xc), argI(t, 8), argF(t, 4), argF(t, 0x18)))
             g_sys->cinematic.lookUnit = unitRef(vm, argI(t, 0x10));
     });
     V::bind("ControlCamera", 5, [](V& vm, const uint8_t* t, ScriptValue&) {
-        if (g_sys->startCinematic(5, vm.strings().get(argI(t, 0x18)), argI(t, 0xc), argI(t, 8), argF(t, 4)))
-            g_sys->cinematic.lookPath = g_sys->mission()->path(vm.strings().get(argI(t, 0x10)));
+        const Mission* mission = g_sys->mission();
+        const MissionPath* lookPath = mission ? mission->path(vm.strings().get(argI(t, 0x10))) : nullptr;
+        g_sys->startCinematic(5, vm.strings().get(argI(t, 0x18)), argI(t, 0xc), argI(t, 8), argF(t, 4), argF(t, 0x1c),
+                             lookPath, argF(t, 0x14));
     });
     // SetCinematicControl(unit, on) (FUN_100d66d0 / FUN_100d6710): brain +0x198, the unit only does what its script
     // orders (AutoPilot clears it); SetCinematicControl(on) (FUN_100d67b0 -> FUN_10092f70) is the global cinematic mode.
@@ -619,21 +695,26 @@ void ScriptSystem::bindBuiltins() {
     V::bind("LookAt", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(vm.owner(), "lookAt", float(unitRef(vm, argI(t, 4)))); });
     V::bind("InstantDeath", 0, [=](V& vm, const uint8_t*, ScriptValue&) { cmd(vm.owner(), "instantDeath"); });
     V::bind("InstantDeath", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitName(vm, t, 4), "instantDeath"); });
-    V::bind("SetFlags", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitRef(vm, argI(t, 8)), "flags", float(argI(t, 4))); });
-    V::bind("SetFlags", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitName(vm, t, 8), "flags", float(argI(t, 4))); });
+    // FUN_100d3ed0 / FUN_100d3f00 set the flags copied into subsequent script orders.
+    V::bind("SetFlags", 0, [](V& vm, const uint8_t* t, ScriptValue&) {
+        g_sys->world().setUnitOrderFlags(unitRef(vm, argI(t, 8)), uint32_t(argI(t, 4)));
+    });
+    V::bind("SetFlags", 1, [](V& vm, const uint8_t* t, ScriptValue&) {
+        g_sys->world().setUnitOrderFlags(unitName(vm, t, 8), uint32_t(argI(t, 4)));
+    });
     V::bind("ActivateFreeRange", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitRef(vm, argI(t, 0xc)), "freeRange", argF(t, 8), float(argI(t, 4))); });
-    // Teleport: (unit, position) and (unit, position, look-at point); unit by name or reference.
+    // The oriented overloads take absolute yaw, pitch and roll in degrees (FUN_100d4af0 / FUN_100d4c10).
     V::bind("Teleport", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitName(vm, t, 0x10), "teleport", argF(t, 0xc), argF(t, 8), argF(t, 4)); });
     V::bind("Teleport", 1, [=](V& vm, const uint8_t* t, ScriptValue&) { cmd(unitRef(vm, argI(t, 0x10)), "teleport", argF(t, 0xc), argF(t, 8), argF(t, 4)); });
     V::bind("Teleport", 2, [=](V& vm, const uint8_t* t, ScriptValue&) {
         int u = unitName(vm, t, 0x1c);
         cmd(u, "teleport", argF(t, 0x18), argF(t, 0x14), argF(t, 0x10));
-        cmd(u, "face", argF(t, 0xc), argF(t, 8), argF(t, 4));
+        cmd(u, "orient", argF(t, 0xc), argF(t, 8), argF(t, 4));
     });
     V::bind("Teleport", 3, [=](V& vm, const uint8_t* t, ScriptValue&) {
         int u = unitRef(vm, argI(t, 0x1c));
         cmd(u, "teleport", argF(t, 0x18), argF(t, 0x14), argF(t, 0x10));
-        cmd(u, "face", argF(t, 0xc), argF(t, 8), argF(t, 4));
+        cmd(u, "orient", argF(t, 0xc), argF(t, 8), argF(t, 4));
     });
     V::bind("SetWaterLevel", 0, [](V&, const uint8_t* t, ScriptValue&) { g_sys->world().unitCommand(-1, "water", argF(t, 4)); });
     V::bind("SetTeamDefcon", 0, [](V&, const uint8_t* t, ScriptValue&) { g_sys->world().teamDefcon(argI(t, 8), argI(t, 4), 0); });
@@ -699,11 +780,13 @@ void ScriptSystem::bindBuiltins() {
         cmd(u, "movementMode", float(argI(t, 4))), cmd(u, "standingMode", float(argI(t, 4)));
     });
     // Teleport onto another unit (FUN_100d4cd0 ref/ref, FUN_100d4d30 ref/name, FUN_100d4df0 name/ref,
-    // FUN_100d4eb0 name/name): the mover (-8) takes the other unit's (-4) placement.
+    // FUN_100d4eb0 name/name): the mover (-8) takes the other unit's (-4) position and orientation.
     auto teleportTo = [=](int mover, int onto) {
-        float p[3];
+        float p[3], angles[3];
         if (mover < 0 || onto < 0 || !g_sys->world().unitPosition(onto, p)) return;
+        const bool oriented = g_sys->world().unitOrientation(onto, angles);
         cmd(mover, "teleport", p[0], p[1], p[2]);
+        if (oriented) cmd(mover, "orient", angles[0], angles[1], angles[2]);
     };
     V::bind("Teleport", 4, [=](V& vm, const uint8_t* t, ScriptValue&) { teleportTo(unitRef(vm, argI(t, 8)), unitRef(vm, argI(t, 4))); });
     V::bind("Teleport", 5, [=](V& vm, const uint8_t* t, ScriptValue&) { teleportTo(unitRef(vm, argI(t, 8)), unitName(vm, t, 4)); });
@@ -738,29 +821,40 @@ void ScriptSystem::bindBuiltins() {
         if (!s.empty()) setObjective(argI(t, 12), &s, argI(t, 4));
     });
     // Nav checkpoints (FUN_10108320): 26 slots with a position and a label ("Check %d" if none).
-    auto setCheckpoint = [](int id, const uint8_t* t, int unit, const std::string& label) {
+    auto setCheckpoint = [](int id, const uint8_t* t, int unit, int recipient, const std::string& label) {
         if (id < 0 || id >= 26) return;
         auto& c = g_sys->checkpoints[id];
         c.active = true, c.unit = unit;
         c.userPlaced = false;
         c.pos[0] = argF(t, 0x18), c.pos[1] = argF(t, 0x14), c.pos[2] = argF(t, 0x10);
+        c.radius = argF(t, 0xc);
+        c.reachSignal = argI(t, 8);
+        c.recipient = recipient;
         c.label = label.empty() ? "CHECK " + std::to_string(id) : label;
         g_sys->selectedCheckpoint = id;
         if (g_sys->verbose) SDL_Log("[script] checkpoint %d %s at %.0f,%.0f", id, c.label.c_str(), c.pos[0], c.pos[2]);
     };
-    V::bind("SetUserCheckpoint", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { setCheckpoint(argI(t, 0x1c), t, -1, vm.strings().get(argI(t, 4))); });
+    V::bind("SetUserCheckpoint", 0, [=](V& vm, const uint8_t* t, ScriptValue&) {
+        setCheckpoint(argI(t, 0x1c), t, -1, vm.owner(), vm.strings().get(argI(t, 4)));
+    });
     V::bind("SetUserCheckpoint", 1, [=](V& vm, const uint8_t* t, ScriptValue&) {
-        setCheckpoint(argI(t, 0x20), t, unitName(vm, t, 0x1c), vm.strings().get(argI(t, 4)));
+        int unit = unitName(vm, t, 0x1c);
+        setCheckpoint(argI(t, 0x20), t, unit, unit, vm.strings().get(argI(t, 4)));
     });
     V::bind("SetUserCheckpoint", 2, [=](V& vm, const uint8_t* t, ScriptValue&) {
-        setCheckpoint(argI(t, 0x20), t, unitRef(vm, argI(t, 0x1c)), vm.strings().get(argI(t, 4)));
+        int unit = unitRef(vm, argI(t, 0x1c));
+        setCheckpoint(argI(t, 0x20), t, unit, unit, vm.strings().get(argI(t, 4)));
     });
-    V::bind("SetUserCheckpoint", 3, [=](V&, const uint8_t* t, ScriptValue&) { setCheckpoint(argI(t, 0x1c), t, -1, g_sys->message(argI(t, 4))); });
+    V::bind("SetUserCheckpoint", 3, [=](V& vm, const uint8_t* t, ScriptValue&) {
+        setCheckpoint(argI(t, 0x1c), t, -1, vm.owner(), g_sys->message(argI(t, 4)));
+    });
     V::bind("SetUserCheckpoint", 4, [=](V& vm, const uint8_t* t, ScriptValue&) {
-        setCheckpoint(argI(t, 0x20), t, unitName(vm, t, 0x1c), g_sys->message(argI(t, 4)));
+        int unit = unitName(vm, t, 0x1c);
+        setCheckpoint(argI(t, 0x20), t, unit, unit, g_sys->message(argI(t, 4)));
     });
     V::bind("SetUserCheckpoint", 5, [=](V& vm, const uint8_t* t, ScriptValue&) {
-        setCheckpoint(argI(t, 0x20), t, unitRef(vm, argI(t, 0x1c)), g_sys->message(argI(t, 4)));
+        int unit = unitRef(vm, argI(t, 0x1c));
+        setCheckpoint(argI(t, 0x20), t, unit, unit, g_sys->message(argI(t, 4)));
     });
     V::bind("SelectCheckpoint", 0, [](V&, const uint8_t* t, ScriptValue&) { g_sys->selectCheckpoint(argI(t, 4)); });
     V::bind("NextCheckpoint", 0, [](V&, const uint8_t*, ScriptValue&) { g_sys->stepCheckpoint(1); });
@@ -779,18 +873,27 @@ void ScriptSystem::bindBuiltins() {
     };
     V::bind("RegisterString", 0, [=](V& vm, const uint8_t* t, ScriptValue&) { showText(vm.strings().get(argI(t, 4))); });
     V::bind("RegisterString", 1, [=](V&, const uint8_t* t, ScriptValue&) { showText(g_sys->message(argI(t, 4))); });
-    // Focus: the script's unit watches another unit and gets event 23 when it comes within range.
+    // FUN_100b8200 keeps the existing proximity and sight state. Reference 6 enables squad focus.
     V::bind("SetFocusNotifyRange", 0, [](V& vm, const uint8_t* t, ScriptValue&) { g_sys->focus_[&vm].range = argF(t, 4); });
     V::bind("SetUnitFocus", 0, [](V& vm, const uint8_t* t, ScriptValue& r) {
         int u = unitName(vm, t, 4);
         bool ok = u >= 0 && g_sys->world().isAlive(u);
-        if (ok) g_sys->focus_[&vm].target = u, g_sys->focus_[&vm].inside = false;
+        if (ok) {
+            auto& focus = g_sys->focus_[&vm];
+            focus.target = u;
+            focus.squad = false;
+        }
         r.setInt(ok);
     });
     V::bind("SetUnitFocus", 1, [](V& vm, const uint8_t* t, ScriptValue& r) {
-        int u = unitRef(vm, argI(t, 4));
+        const int ref = argI(t, 4);
+        int u = unitRef(vm, ref);
         bool ok = u >= 0 && g_sys->world().isAlive(u);
-        if (ok) g_sys->focus_[&vm].target = u, g_sys->focus_[&vm].inside = false;
+        if (ok) {
+            auto& focus = g_sys->focus_[&vm];
+            focus.target = u;
+            focus.squad = ref == 6;
+        }
         r.setInt(ok);
     });
     // GetUnitStatus returns a UNIT_INFO struct (6 ints, FUN_100d6850).

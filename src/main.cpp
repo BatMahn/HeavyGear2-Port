@@ -250,8 +250,13 @@ int main(int argc, char** argv) {
             for (auto& v : ch->variants) {
                 VarRecord rec;
                 if (v.hidden || !gd.variantRecord(v.file, rec)) continue;
-                for (auto& w : rec.weapons)
-                    if (int idx = gd.weaponIndex(w.wpn); idx >= 0) gear.weapons.push_back({w.slot, idx});
+                for (auto& w : rec.weapons) {
+                    if (int idx = gd.weaponIndex(w.wpn); idx >= 0) {
+                        gear.weapons.push_back({w.slot, idx});
+                        gear.startingAmmo.push_back(gd.startingRounds(w));
+                    }
+                }
+                gear.hasLoadout = rec.weapons.empty();
                 gear.armor = rec.armor, gear.fireControl = rec.fireControl;
                 gear.hasSystems = true, gear.sensors = rec.sensors, gear.maneuver = rec.maneuver;
                 gear.perks = rec.perks, gear.flaws = rec.flaws;
@@ -290,6 +295,8 @@ int main(int argc, char** argv) {
             MissionSetup setup;
             setup.mission = net.arena;
             setup.player.chassis = gear.chassis, setup.player.weapons = gear.weapons;
+            setup.player.hasLoadout = gear.hasLoadout;
+            setup.player.startingAmmo = gear.startingAmmo;
             setup.player.armor = gear.armor, setup.player.fireControl = gear.fireControl;
             setup.player.hasSystems = gear.hasSystems, setup.player.sensors = gear.sensors, setup.player.maneuver = gear.maneuver;
             setup.player.perks = gear.perks, setup.player.flaws = gear.flaws;

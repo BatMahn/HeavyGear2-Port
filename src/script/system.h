@@ -19,6 +19,7 @@ public:
     virtual ~ScriptWorld() = default;
     virtual int findUnit(const std::string& name);  // -1 if none
     virtual int teamOf(int unit);
+    static const char* campaignPilotName(int ref);  // named references 7 .. 0x11
     virtual bool isAlive(int unit) { return unit >= 0; }
     virtual bool userAlive() { return true; }
     // Campaign roster status of a named squad pilot (FUN_100842e0): 1 ejected (+0xc11), -1 gear lost, 0 otherwise
@@ -29,6 +30,11 @@ public:
     virtual void objectiveStatus(int objective, int status) { (void)objective, (void)status; }
     virtual void playSound(const std::string& wav, bool global) { (void)wav, (void)global; }
     virtual bool unitPosition(int unit, float out[3]) { (void)unit, (void)out; return false; }
+    virtual bool unitOrientation(int unit, float degrees[3]) { (void)unit; (void)degrees; return false; }
+    bool unitAtCheckpoint(int unit, const float position[3], float radius, bool includeAltitude);
+    virtual bool squadAtCheckpoint(const float position[3], float radius);
+    virtual int closestUserSquadMember(const float[3]) { return playerUnit(); }
+    virtual bool focusInView(int viewer, int target, float distance) { (void)viewer; (void)target; (void)distance; return false; }
     // Unit orders (FollowPath, AutoSleep, ActivateUnit, SetSpeed, Attack, FullBrake, AutoPilot...).
     virtual int playerUnit() { return -1; }
     virtual void unitSleep(int, bool) {}
@@ -36,6 +42,7 @@ public:
     virtual void unitGoto(int, const float[3]) {}
     virtual bool unitFollowPath(int, const std::string&) { return false; }
     virtual bool unitAssignPath(int, const std::string&) { return false; }
+    virtual void setUnitOrderFlags(int, uint32_t) {}
     virtual void unitStop(int) {}
     virtual void unitSpeed(int, float) {}
     virtual void unitAttack(int, int) {}
@@ -106,15 +113,25 @@ public:
 
     // Mission user interface driven by the scripts (objectives, nav checkpoints, centre-screen text).
     struct Objective { std::string text; int status = 0; };  // status 1 active, 2 complete, 3 failed
-    struct Checkpoint { bool active = false; float pos[3] = {0, 0, 0}; int unit = -1; std::string label; bool userPlaced = false; };
+    struct Checkpoint {
+        bool active = false;
+        float pos[3] = {0, 0, 0};
+        int unit = -1;
+        std::string label;
+        bool userPlaced = false;
+        float radius = 0;
+        int reachSignal = -1;
+        int recipient = -1;
+    };
     Objective objectives[8];
     Checkpoint checkpoints[26];
     bool tacticalAccess = true;
     int selectedCheckpoint = -1;
     std::string screenText;
     float screenTextUntil = 0;
-    // Cinematic camera (ControlCamera): moves along a mission path for `duration` seconds looking at a unit, a point or
-    // another path. When the time runs out it broadcasts `endSig` but stays the view (finished) until
+    // Cinematic camera (ControlCamera): travels along a mission path at the authored rate while looking at a unit,
+    // point or second path. A positive timer controls the end signal. Otherwise the paths control it. The camera
+    // stays the view (finished) until
     // something switches the view (FUN_10092ff0): ControlCamera(), another camera kind, or the user's view key, which
     // raise `skipSig` instead if the camera had not finished yet. `kind` is the original's camera object (FUN_10092ff0
     // case 2..5): starting the same kind again just re-arms it, no signal for the old run.
@@ -126,7 +143,7 @@ public:
         int lookUnit = -1;
         bool hasLookPoint = false;
         float lookPoint[3] = {0, 0, 0};
-        float duration = 0, t = 0;
+        float eyeTravelTime = 0, lookTravelTime = 0, duration = 0, t = 0;
         int endSig = -1, skipSig = -1;
     } cinematic;
     bool cinematicCamera(float eye[3], float at[3]);
@@ -146,7 +163,8 @@ public:
     float fadeAlpha() const;  // 0 clear .. 1 black
     int focusOf(ScriptVM* vm) const;  // SetCinematicControl(on): letterboxed, no HUD
     const Mission* mission() const { return mission_; }
-    bool startCinematic(int kind, const std::string& path, int endSig, int skipSig, float duration);
+    bool startCinematic(int kind, const std::string& path, int endSig, int skipSig, float duration, float eyeSpeed,
+                        const MissionPath* lookPath = nullptr, float lookSpeed = 0);
     const std::string& message(int index) const;  // the mission's UserMessageFile line
     bool checkpointPosition(int id, float out[3]);
     bool addNavPoint(float x, float y, float z);
@@ -157,6 +175,7 @@ public:
 private:
     std::shared_ptr<ScriptProgram> program(const std::string& name, std::string* err);
     void bindBuiltins();
+    void updateCheckpoints();
 
     const FileSystem& fs_;
     const Mission* mission_ = nullptr;
@@ -165,7 +184,11 @@ private:
     std::vector<std::shared_ptr<ScriptProgram>> programs_;
     struct Instance { std::unique_ptr<ScriptVM> vm; int unit; int deadTicks = 0; };  // unit -1 = mission script
     std::vector<Instance> vms_;
-    struct Focus { int target = -1; float range = 0; bool inside = false; };  // SetUnitFocus / range: event 23
+    struct Focus {
+        int target = -1;
+        float range = 180.f;  // FUN_100b77a0: default +0xbc
+        bool squad = false, inside = false, seen = false;
+    };
     std::map<ScriptVM*, Focus> focus_;
     bool fadeHold_ = false;
     std::map<int, std::string> messages_;
@@ -173,6 +196,7 @@ private:
     std::vector<Timer> timers_;
     ScriptVM* current_ = nullptr;
     float time_ = 0, dt_ = 1.f / 30.f;
+    float nextCheckpointCheck_ = 0;
 };
 
 }  // namespace hg2

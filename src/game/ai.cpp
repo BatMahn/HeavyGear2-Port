@@ -120,8 +120,19 @@ const AiSystem::Unit* AiSystem::find(int object) const {
 void AiSystem::sleep(int o, bool on) {
     if (Unit* u = find(o)) u->asleep = on;
 }
+void AiSystem::setScriptOrderFlags(int object, uint32_t flags) {
+    if (Unit* u = find(object)) u->scriptOrderFlags = flags;
+}
 void AiSystem::gotoPoint(int o, const Vec3& p) {
-    if (Unit* u = find(o)) u->path = {p}, u->pathIdx = 0, u->asleep = false, u->pathPause = 0.f, u->braked = false;
+    if (Unit* u = find(o)) {
+        u->path = {p};
+        u->pathIdx = 0;
+        u->pathFlags = u->scriptOrderFlags;
+        u->hop = false;
+        u->asleep = false;
+        u->pathPause = 0.f;
+        u->braked = false;
+    }
 }
 bool AiSystem::followPath(int o, const std::string& name) {
     const MissionPath* p = scene_->mission().path(name);
@@ -132,6 +143,7 @@ bool AiSystem::followPath(int o, const std::string& name) {
     for (auto& q : p->points) u->path.push_back(Vec3(q[0], q[1], q[2]));
     u->route = u->path, u->routeIdx = -1, u->hop = false;
     u->pathIdx = 0;
+    u->pathFlags = u->scriptOrderFlags;
     u->asleep = false;
     u->pathPause = 0.f;
     return true;
@@ -286,6 +298,20 @@ bool AiSystem::face(int o, const Vec3& p) {
     Vec3 d = p - u->body.position();
     if (d.x * d.x + d.z * d.z > 0.01f) u->body.setYaw(std::atan2(-d.x, -d.z));
     return true;
+}
+
+bool AiSystem::orientation(int object, Vec3& angles) const {
+    const Unit* u = find(object);
+    if (!u) return false;
+    angles = {u->body.yaw(), u->body.pitch(), u->body.roll()};
+    return true;
+}
+
+void AiSystem::setOrientation(int object, float yaw, float pitch, float roll) {
+    if (Unit* u = find(object)) {
+        u->body.setYaw(yaw);
+        u->body.setTilt(pitch, roll);
+    }
 }
 
 void AiSystem::follow(int object, int leader, int group, int slot) {
@@ -542,8 +568,8 @@ int AiSystem::squadSize(int leader, int group, int member) const {
 }
 
 int AiSystem::relation(int o, int ref) const {
-    if (ref >= 7 && ref <= 0x17) {  // the user's squad mates: gears on the user's side, by mission order
-        int want = ref <= 0x11 ? ref - 7 : ref - 0x12, n = 0, side = teamOf(player_->object());
+    if (ref >= 0x12 && ref <= 0x17) {  // formation references
+        int want = ref - 0x12, n = 0, side = teamOf(player_->object());
         for (auto& u : units_)
             if (u.team == side && u.type == 0x48 && n++ == want) return u.object;
         return -1;
@@ -957,13 +983,15 @@ bool AiSystem::think(Unit& u, float dt) {
     if (tac == "chickenwalkercombat1") {
         // FUN_100aa530: in sight and reach: 50 % a move firing on the way (9) and a TURNTO (9), else TURNTO (9) +
         // FIREWPN_V 5 s (10); otherwise MOVETO where the target was last seen firing on the way (9) until it is in
-        // sight and reach. (The move's offset comes from FUN_100b6eb0, not traced: a random point within 32 m here.)
+        // sight and reach. FUN_100b6eb0 chooses a point 64 m ahead, up to 30 degrees either side of the heading.
         if (u.step == 0) {
             if (haveTarget && u.los && u.inRange) {
                 if (combat_->longestRange(u.object) <= 0) return false;
                 if (rand01() > 0.5f) {
-                    float rr = 32.f * rand01(), ang = rand01() * 2 * kPi;
-                    post(u, 2, 9, 3.f, me + Vec3(std::sin(ang) * rr, 0, std::cos(ang) * rr)), post(u, 6, 9, 3.f, tp, u.target);
+                    const float yaw = u.body.yaw() + (2.f * rand01() - 1.f) * (kPi / 6.f);
+                    const Vec3 waypoint = me - Vec3(std::sin(yaw), 0, std::cos(yaw)) * 64.f;
+                    post(u, 2, 9, 3.f, waypoint);
+                    post(u, 6, 9, 3.f, waypoint);
                 } else {
                     post(u, 6, 9, 3.f, tp, u.target), post(u, 10, 10, 5.f, tp, u.target);
                 }
@@ -1114,12 +1142,15 @@ void AiSystem::update(float dt) {
             int nearE = -1, nearF = -1;
             auto look = [&](int obj, int team, const Vec3& p) {
                 if (obj == u.object || !combat_->alive(obj) || dozing(obj)) return;
-                float d = length(p - me);
+                const Vec3 delta = p - me;
+                const float d = length(delta);
                 if (d > u.visRange) return;
+                // FUN_100ba1c0 ranks eligible contacts by FUN_100b5c00, the largest horizontal separation.
+                const float notifyDistance = std::max(std::fabs(delta.x), std::fabs(delta.z));
                 if (team == u.team) {
-                    if (d < bestF) bestF = d, nearF = obj;
-                } else if (team >= 100 && targetable(obj) && exposedTo(obj, d) && d < bestE) {
-                    bestE = d, nearE = obj;
+                    if (notifyDistance < bestF) bestF = notifyDistance, nearF = obj;
+                } else if (team >= 100 && targetable(obj) && exposedTo(obj, d) && notifyDistance < bestE) {
+                    bestE = notifyDistance, nearE = obj;
                 }
             };
             if (playerAlive) look(player_->object(), playerTeam, player_->position());
@@ -1140,8 +1171,8 @@ void AiSystem::update(float dt) {
         if (u.nearShooter >= 0 && (u.nearAgo += dt) > R.hitMemory) u.nearShooter = -1;
         // ---- target (FUN_100b9300): a locked target is kept; otherwise the target is held for the team's 5 s
         // (+0x23c) and chosen again: whoever hit the unit within the record's +0x1c, else the best contact by the
-        // team's targeting mode 2 (FUN_100bcaf0: -distance + 5 x the firepower of its loaded weapons + its armour
-        // points, FUN_100502d0), else the nearest contact; none: look again in 0.5 s
+        // team's targeting mode 2 (FUN_100bcaf0): rank all radar contacts, multiplying the score of exposed ones by
+        // 100. A contact can be pursued while its signal is too weak to engage it.
         bool cinematicMode = combatHold_ || u.cinematic;
         if (u.forced >= 0 && !combat_->alive(u.forced)) u.forced = -1;
         if (u.order == OrderAttack && u.forced < 0) u.order = OrderFollow;
@@ -1159,8 +1190,9 @@ void AiSystem::update(float dt) {
                     auto score = [&](int obj, int team, const Vec3& p) {
                         if (obj == u.object || team == u.team || team < 100 || !combat_->alive(obj) || dozing(obj) || !targetable(obj)) return;
                         float d = length(p - me);
-                        if (d > u.visRange || !exposedTo(obj, d)) return;
+                        if (d > contactR) return;
                         float s = -d + 5.f * combat_->firepower(obj) + combat_->hitpoints(obj);
+                        if (combat_->exposed(obj)) s *= 100.f;
                         if (s > best) best = s, cand = obj;
                     };
                     if (playerAlive) score(player_->object(), playerTeam, player_->position());
@@ -1199,7 +1231,8 @@ void AiSystem::update(float dt) {
         const bool directed = u.target >= 0 && u.target == u.forced;
         const bool retaliate = (u.attacker >= 0 && u.hitAgo < R.hitMemory) || (u.nearShooter >= 0 && u.nearAgo < R.hitMemory);
         const bool fireAtWill = u.engagement == Engagement::FireAtWill;
-        const bool fireAllowed = !u.braked && (directed || fireAtWill || (u.engagement == Engagement::ReturnFire && retaliate));
+        const bool fireAllowed = !u.braked && u.engagement != Engagement::HoldFire &&
+                                 (directed || fireAtWill || (u.engagement == Engagement::ReturnFire && retaliate));
         bool engage = haveTarget && u.exposed && fireAllowed &&
                       (directed || retaliate || (fireAtWill && (u.heardShot || u.nearEnemyDist <= R.engage || u.seen >= R.seenTime)));
         u.heardShot = false;
@@ -1269,8 +1302,9 @@ void AiSystem::update(float dt) {
         float modeT = modeThrottle(u), pathT = u.speedSet >= 0 ? u.speedSet : modeT;
         u.trigger = false;
         Vec3 leaderPos;
+        const bool pathFire = (u.pathFlags & 0x8) != 0;
         bool pathFirst = !u.path.empty() && u.pathIdx < u.path.size() && u.forced < 0 &&
-                         (combat_->range(u.object) <= 0 || (u.team == playerTeam && u.type != 0x48));
+                         (pathFire || combat_->range(u.object) <= 0 || (u.team == playerTeam && u.type != 0x48));
         bool tacticDrives = !u.braked && !pathFirst && u.mode != 0 && !u.tactic.empty() && !(u.mode == 2 && u.leader >= 0);
         // PathFollow1 (FUN_100ae440): from the nearest node of the unit's path, MOVE_DIRECT to a neighbour chosen at
         // random (50/50 back or on), clamped at the ends, so the unit wanders up and down its path for good.
@@ -1292,7 +1326,7 @@ void AiSystem::update(float dt) {
             }
             Vec3 p = u.route[u.routeIdx];
             if (has(u.nonCombatTactic, "pathfollow2")) p = p + Vec3(rand01() * 2 - 1, 0, rand01() * 2 - 1) * 8.f;
-            u.path = {p}, u.pathIdx = 0, u.hop = true;
+            u.path = {p}, u.pathIdx = 0, u.pathFlags = 0, u.hop = true;
             if (tacDbg) SDL_Log("ai %d pathfollow node %d/%d at %.0f,%.0f", u.object, u.routeIdx, n, p.x, p.z);
         }
         if (tacticDrives) {
@@ -1398,6 +1432,8 @@ void AiSystem::update(float dt) {
             if (u.drive != 0) {  // Forward / Backward
                 in.throttle = float(u.drive);
             } else if (u.mobile && !u.path.empty() && u.pathIdx < u.path.size()) {  // follow waypoints
+                // FUN_10038070 holds the trigger on FollowPath orders with flag 0x8. Normal aiming still governs firing.
+                u.trigger = pathFire;
                 u.pathPause = std::max(0.f, u.pathPause - dt);
                 if (u.pathPause == 0.f) {
                     // advance past waypoints that are reached, passed, or farther than the one after them
