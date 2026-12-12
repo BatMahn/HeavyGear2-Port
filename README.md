@@ -10,7 +10,10 @@ installation needed).
 
 See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
 
-## Status (v0.32.0)
+## Status (v0.33.0)
+
+This release restores the animated mission loading screen and fixes mission progression, combat behavior,
+multiplayer respawns and empty refits, controller profiles, and memory use across repeated mission loads.
 
 The game now starts in the original shell, drawn from the game's own layouts and artwork:
 

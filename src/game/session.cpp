@@ -320,30 +320,12 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             degrees[2] = angles.z / kDeg;
             return true;
         }
-        bool focusInView(int viewer, int target, float distance) override {
-            if (!scene || distance > (ai ? ai->visibilityRange(viewer) : 250.f)) return false;
-            if (pl && pl->space) return true;
-            // FUN_10053a20 sight line from the viewer's eye to the focus unit, through terrain and scenery.
-            Vec3 eye, point;
-            if (!scene->objectPosition(viewer, eye) || !scene->objectPosition(target, point)) return false;
-            eye.y += 3.f;
-            point.y += 3.f;
-            scene->frameWorld(viewer, "pov", eye);
-            const Vec3 delta = point - eye;
-            const float span = std::max({std::fabs(delta.x), std::fabs(delta.y), std::fabs(delta.z)});
-            if (span > 300.f) return false;
-            if (span <= 4.f) return true;
-            if (scene->terrainRay(eye, point) < 1.f) return false;
-            float fraction;
-            const int hit = scene->raycast(eye, point, viewer, fraction);
-            return hit < 0 || hit == target;
-        }
         const Scene* scene = nullptr;
         AiSystem* ai = nullptr;
         Combat* combat = nullptr;
         int player = -1;
         int userTarget = -1;
-        bool control = true;
+        bool control = true, space = false;
         std::vector<std::pair<std::string, int>> squadPilots;  // name, gear object (the campaign roster's squad list)
         bool squadAtCheckpoint(const float position[3], float radius) override {
             if (ScriptWorld::squadAtCheckpoint(position, radius)) return true;
@@ -386,6 +368,25 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         bool isAlive(int unit) override {
             if (unit < 0 || (scene && scene->objectHidden(unit))) return false;
             return !combat || combat->alive(unit);
+        }
+        bool focusInView(int observer, int target, float distance) override {
+            if (distance > (ai ? ai->visibilityRange(observer) : 250.f)) return false;
+            if (space) return true;
+            if (!scene) return false;
+            // FUN_10053a20 checks from the observer's sensor to the target. It accepts very close targets and caps
+            // the ground visibility test at 300 m independently of SetVisibilityRange.
+            Vec3 from, to;
+            Mat4 pov;
+            if (scene->frameWorldMatrix(observer, "pov", pov)) from = pov.transformPoint(Vec3{});
+            else if (!scene->objectCenter(observer, from)) return false;
+            if (!scene->objectCenter(target, to)) return false;
+            const Vec3 delta = to - from;
+            const float reach = std::max({std::abs(delta.x), std::abs(delta.y), std::abs(delta.z)});
+            if (reach > 300.f) return false;
+            if (reach <= 4.f) return true;
+            float hitFraction;
+            const int hit = scene->raycast(from, to, observer, hitFraction);
+            return (hit < 0 || hit == target) && scene->terrainRay(from, to) >= std::min(1.f, hitFraction);
         }
         bool userAlive() override {
             bool a = player < 0 || !combat || combat->alive(player);
@@ -440,12 +441,16 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         // maglev trains (class 0x13e, FUN_10073a00) and elevators (0x60, FUN_10073ef0, same path slots): AssignPath stores the path's points offset by the train's own
         // position (FUN_10073bd0); Forward(n) / Backward(n) (vtable +0x224 / +0x228) run it n points along it;
         // the update (FUN_10073d10) moves at speed x dt toward the next point
-        struct Rail { std::vector<Vec3> pts; int cur = 0, target = 0, dir = 0, count = 0; float speed = 20.f; Vec3 pos; };
+        struct Rail { std::vector<Vec3> pts; int cur = 0, target = 0, dir = 0, count = 0; float throttle = 0.8f; Vec3 pos; };
         std::map<int, Rail> rails;
         bool isRail(int u) const {
             if (u < 0 || size_t(u) >= m->objects.size()) return false;
             const int type = m->objects[size_t(u)].type;
             return type == 0x13e || type == 0x60;
+        }
+        float railTopSpeed(int unit) const {
+            // FUN_10073ef0 gives elevators a 2 m/s cap. PathObj uses the base unit's Movement 8.
+            return m->objects[size_t(unit)].type == 0x60 ? 2.f : 8.f * 6.f * 0.278f;
         }
         void unitGoto(int u, const float p[3]) override {
             if (u == player && player >= 0) userPath = {Vec3(p[0], p[1], p[2])}, userPathIdx = 0, userPathPause = 0.f;
@@ -523,7 +528,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         }
         void unitSpeed(int u, float k) override {
             if (pl && u == player) userPathThrottle = std::clamp(k / std::max(1.f, 6.f * pl->def().movement1), 0.f, 1.f);
-            else if (isRail(u)) rails[u].speed = std::max(0.f, k * 0.278f);
+            else if (isRail(u)) rails[u].throttle = std::clamp(k * 0.278f / railTopSpeed(u), 0.f, 1.f);
             else if (Flyer* f = scriptedFlyer(u)) {
                 f->speed = std::max(0.f, k * 0.278f);
                 if (f->topSpeed > 0.f) f->speed = std::min(f->speed, f->topSpeed);
@@ -538,8 +543,19 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         }
         void userControl(bool on) override { control = on; }
         Audio* audio = nullptr;
-        void playSound(const std::string& w, bool) override { if (audio) audio->play(w, 0.9f); }
-        void queueDialog(const std::string& w) override { if (audio) audio->queueDialog(w); }
+        void playSound(const std::string& w, int unit, bool global) override {
+            if (!audio) return;
+            if (global) {
+                audio->play(w, 0.9f);
+            } else {
+                float pos[3];
+                if (unitPosition(unit, pos)) {
+                    const Vec3 at(pos[0], pos[1], pos[2]);
+                    audio->play(w, 0.9f, &at);
+                }
+            }
+        }
+        void queueDialog(const std::string& w, float delay) override { if (audio) audio->queueDialog(w, delay); }
         void flushDialog() override { if (audio) audio->flushDialog(); }
         Player* pl = nullptr;
         bool* externalView = nullptr;
@@ -558,9 +574,16 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         void setHitpoints(int u, int hp) override { if (combat) combat->setHitpoints(u, float(hp)); }
         void setInvincible(int u, bool on) override { if (combat) combat->setInvincible(u, on); }
         Scene* sceneRW = nullptr;
-        int unitRelation(int u, int ref) override {
-            if (const char* name = campaignPilotName(ref)) return squadPilot(name);
-            return ai ? ai->relation(u, ref) : -1;
+        int unitRelation(int unit, int ref) override {
+            if (combat && !combat->multiplayer) {
+                if (const char* name = campaignPilotName(ref)) return squadPilot(name);
+                if (ref >= 0x12 && ref <= 0x17) {
+                    // FUN_100d1230 enumerates the actual slots A0, B0, A1, B1, ... in launch order.
+                    const size_t slot = size_t(ref - 0x12);
+                    return slot < squadPilots.size() ? squadPilots[slot].second : -1;
+                }
+            }
+            return ai ? ai->relation(unit, ref) : -1;
         }
         void unitCommand(int u, const std::string& c, float a, float b, float cc, float d, const std::string& str) override {
             if (c == "water") {
@@ -569,31 +592,36 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (combat) combat->kill(u);
                 if (verbose && scene && u >= 0 && scene->objectHidden(u)) SDL_Log("[script] InstantDeath removed unit %d", u);
             } else if (c == "teleport") {
-                // Gear placement clears linear velocity in FUN_10056690 and FUN_10056810.
+                const Vec3 position(a, b, cc);
                 if (pl && u == player) {
-                    const float altitude = sceneRW && sceneRW->hasTerrain() ? sceneRW->groundHeight(a, cc) : b;
-                    pl->halt();
-                    pl->teleport(Vec3(a, altitude, cc));
+                    // The gear's Teleport handler writes the authored XYZ and clears its old orders.
+                    userPath.clear();
+                    pl->scriptTeleport(position);
                 } else if (Flyer* f = scriptedFlyer(u)) {
-                    f->pos = Vec3(a, b, cc);
+                    f->pos = position;
+                    f->pts.clear();
+                    f->idx = 0;
+                    f->pause = 0.f;
                     f->patrolNode = -1;
                     if (sceneRW) sceneRW->setObjectPose(u, f->pos, f->yaw, -1, 0.f, f->pitch, f->roll);
-                } else if (ai) {
-                    ai->command(u, "fullStop", 0, 0, 0, {});
-                    ai->teleport(u, Vec3(a, b, cc));
+                } else if (sceneRW && (!ai || !ai->scriptTeleport(u, position))) {
+                    // Gates and rail vehicles are scene objects without an AI body.
+                    sceneRW->setObjectPosition(u, position);
+                    if (auto rail = rails.find(u); rail != rails.end()) rail->second.pos = position;
                 }
-            } else if (c == "orient") {
+            } else if (c == "orientation") {
+                // The oriented Teleport overloads build the placement matrix with FUN_1001d7c0.
                 const float yaw = a * kDeg, pitch = b * kDeg, roll = cc * kDeg;
                 if (pl && u == player) {
-                    pl->setYaw(yaw);
-                    pl->setTilt(pitch, roll);
+                    pl->scriptOrientation(yaw, pitch, roll);
                 } else if (Flyer* f = scriptedFlyer(u)) {
                     f->yaw = yaw;
                     f->pitch = pitch;
                     f->roll = roll;
-                    if (sceneRW) sceneRW->setObjectPose(u, f->pos, yaw, -1, 0.f, pitch, roll);
-                } else if (ai) {
-                    ai->setOrientation(u, yaw, pitch, roll);
+                    if (sceneRW) sceneRW->setObjectPose(u, f->pos, f->yaw, -1, 0.f, pitch, roll);
+                } else if (sceneRW && (!ai || !ai->orient(u, yaw, pitch, roll))) {
+                    Vec3 position;
+                    if (sceneRW->objectPosition(u, position)) sceneRW->setObjectPose(u, position, yaw, -1, 0.f, pitch, roll);
                 }
             } else if (c == "fullStop" && pl && u == player) {
                 pl->halt();
@@ -612,9 +640,10 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 const int size = int(r.pts.size());
                 r.dir = c == "forward" ? 1 : -1;
                 r.count = int(std::clamp(a, 0.f, float(size)));
-                r.target = r.cur + r.dir;
-                if (r.count == 0 || r.target < 0 || r.target >= size) r.dir = 0;
-                if (r.dir && getenv("HG2_AUTODBG")) SDL_Log("rail %d starts at %.2f m/s", u, r.speed);
+                // FUN_10073b10 / FUN_10073b70 use the endpoint again when the requested step is outside the path.
+                r.target = size > 0 ? std::clamp(r.cur + r.dir, 0, size - 1) : 0;
+                if (r.count == 0) r.dir = 0;
+                if (r.dir && getenv("HG2_AUTODBG")) SDL_Log("rail %d starts at %.2f m/s", u, r.throttle * railTopSpeed(u));
             } else if (Flyer* f = c == "pausePath" ? scriptedFlyer(u) : nullptr) {
                 if (f->idx < f->pts.size()) {
                     f->pause = std::max(0.f, a);
@@ -694,10 +723,12 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         player.setYaw(T.startYaw * kDeg);
     }
     Combat combat;
-    if (player.active()) {
-        combat.init(fs, scene, player.def(), player.object());
-        if (!setup.net) combat.setActiveSensors(player.object(), false);
-    }
+    if (player.active()) combat.init(fs, scene, player.def(), player.object());
+    auto setSquadRadar = [&](bool active) {
+        combat.setActiveSensors(player.object(), active);
+        if (!setup.net)
+            for (int mate : mates) combat.setActiveSensors(mate, active);
+    };
     auto applyGearChoice = [&](int object, const GearChoice& gear) {
         if (gear.armor > 0) combat.setStats(object, gear.armor, gear.fireControl);
         if (gear.hasSystems) combat.setSystems(object, gear.sensors, gear.maneuver, gear.perks, gear.flaws);
@@ -713,6 +744,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     // object header (0x3a / 0x3b) comes before any terrain, i.e. a mission without terrain; instant action and
     // missions started without the shell get it the same way (the briefing's space flag says the same)
     const bool space = setup.space || scene.mission().terrain.empty();
+    world.space = space;
     combat.setSpace(space);
     if (space) player.space = true, ai.setSpace(true);
     if (getenv("HG2_NOZEROG") && player.active()) combat.testClearFlaws(player.object(), 1u << 14);  // test: vacuum damage
@@ -735,6 +767,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         ai.follow(mates[i], player.object(), int(i % 2), int(i / 2));
         applyGearChoice(mates[i], setup.squad[i].gear);
     }
+    if (player.active() && !setup.net) setSquadRadar(false);
     Audio* audio = app.audioOk && !offscreen ? &app.audio : nullptr;
     if (audio && getenv("HG2_DEBUG")) SDL_Log("mission RedBook_Track %d", scene.mission().musicTrack);
     if (audio && scene.mission().musicTrack > 0) audio->playTrack(scene.mission().musicTrack);  // RedBook_Track
@@ -800,9 +833,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         return idx;
     };
     fhost.recycle = [&](int o) {
+        // FUN_1005d610 signals event 10 before removing a living unit from the field.
+        scripts.unitSignal(o, EV_RECYCLED);
         if (getenv("HG2_FOUNTDBG")) SDL_Log("fountain: unit %d recycled", o);
-        // FUN_1005d879 signals the live unit's script before the generator reclaims it.
-        scripts.unitSignal(o, EV_FOUNTAIN_RECYCLED);
         scene.hideObject(o), ai.sleep(o, true);
     };
     fhost.alive = [&](int o) { return combat.alive(o) && !scene.objectHidden(o); };
@@ -997,18 +1030,21 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 ia[i].respawnAt = iaClock() + 2.0;
             } else if (iaClock() > ia[i].respawnAt) {
                 ia[i].respawnAt = -1;
-                if (!iaPlace(i)) {
-                    // Retail leaves the gear at its wreck if every spawn point is occupied. Rebuilding the
-                    // AI reads the mission record, which otherwise still has the previous spawn coordinates.
-                    Vec3 wreck;
-                    if (ai.position(idx, wreck)) placeAt(idx, wreck, placedYaw(idx));
-                }
+                const bool relocated = iaPlace(i);
+                // FUN_10094fd0 keeps the destroyed unit's pose if it cannot find a clear spawn.
+                Vec3 wreck;
+                const bool keepWreck = !relocated && scene.objectPosition(idx, wreck);
+                if (keepWreck) placeAt(idx, wreck, placedYaw(idx), false);
                 scene.clearDamage(idx);
                 ai.respawn(idx);
-                const MissionObject& mo = scene.mission().objects[size_t(idx)];
-                Vec3 q(float(mo.pos[0]), 0, float(mo.pos[2])), a0, a2;
-                AiSystem::yawAxes(float(mo.rot[0]) * kDeg, a0, a2);
-                ai.teleport(idx, q), ai.face(idx, q - a2 * 10.f);
+                if (relocated) {
+                    const MissionObject& mo = scene.mission().objects[size_t(idx)];
+                    Vec3 q(float(mo.pos[0]), 0, float(mo.pos[2])), a0, a2;
+                    AiSystem::yawAxes(float(mo.rot[0]) * kDeg, a0, a2);
+                    ai.teleport(idx, q), ai.face(idx, q - a2 * 10.f);
+                } else if (keepWreck) {
+                    ai.scriptTeleport(idx, wreck);
+                }
                 iaReset(i);
                 ia[i].wasAlive = true;
                 if (getenv("HG2_DEBUG")) SDL_Log("instant action: enemy %d back (%d/%d) at spawn %d", idx, ia[i].deaths, setup.waves, ia[i].lastSpawn);
@@ -1111,23 +1147,29 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     auto drainCombatEvents = [&]() {
         for (auto& n : combat.nearShots) ai.nearMiss(n.victim, n.shooter);
         combat.nearShots.clear();
-        std::set<int> damageEvents;
+        std::map<int, int> damageEvents;
         for (auto& h : combat.hits) {
             ai.hitBy(h.victim, h.shooter);
-            if (h.damageEvent) damageEvents.insert(h.victim);
             if (h.level >= 2) {  // flinch (light hits only now and then)
                 if (h.victim == player.object()) player.hitReaction(h.level);
                 else if (h.level >= 3 || rand() % 3 == 0) ai.hitReaction(h.victim, h.level);
             }
-            float& last = lastHitEvent[h.victim];
-            if (scripts.time() - last < 0.5f && last > 0) continue;
-            last = scripts.time();
+            if (setup.net) {
+                float& last = lastHitEvent[h.victim];
+                if (last > 0.f && scripts.time() - last < 0.5f) continue;
+                last = scripts.time();
+                scripts.unitSignal(h.victim, h.level);
+            } else if (h.damageEvent) {
+                // The brain keeps the most recent damage event until FUN_100b9df5 consumes it.
+                damageEvents[h.victim] = h.damageEvent;
+            }
             scripts.unitSignal(h.victim, EV_HIT);
             if (h.shooter == player.object()) scripts.unitSignal(h.victim, EV_HIT_BY_USER);
-            scripts.unitSignal(h.victim, h.level);  // 2 light, 3 medium, 4 heavy damage (FUN_10058fd0)
         }
-        // FUN_100b9fe0 raises event 28 once per damaged unit per brain update, alongside its damage level.
-        for (int victim : damageEvents) scripts.unitSignal(victim, EV_ANY_DAMAGE);
+        for (const auto& [victim, severity] : damageEvents) {
+            scripts.unitSignal(victim, severity);
+            scripts.unitSignal(victim, EV_DAMAGE);
+        }
         combat.hits.clear();
         combat.damaged.clear();
         for (int obj : combat.destroyed) {
@@ -1365,14 +1407,18 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     };
     // FUN_10114210 accepts the object the reticle ray hit separately from the radar contact lists.
     int& userTarget = world.userTarget;
+    int radarRange = 300;
     bool opticalTarget = false;
     auto selectTarget = [&](int object, bool optical = false) {
         userTarget = object, opticalTarget = optical;
         if (getenv("HG2_TARGETDBG")) SDL_Log("target: %d (%s)", object, optical ? "reticle" : "radar");
     };
     auto visibleTarget = [&](int i) {
-        return i >= 0 && size_t(i) < scene.mission().objects.size() && i != player.object() &&
-               combat.damageable(i) && combat.alive(i) && !scene.objectHidden(i);
+        const auto& objects = scene.mission().objects;
+        if (i < 0 || size_t(i) >= objects.size() || i == player.object() || !combat.alive(i) || scene.objectHidden(i))
+            return false;
+        // Reticle selection can inspect scripted structures with no destructible hit points, such as S12's prison.
+        return combat.damageable(i) || (!setup.net && !objects[size_t(i)].script.empty());
     };
     auto targetable = [&](int i, bool friendly) {
         const auto& objs = scene.mission().objects;
@@ -1390,7 +1436,10 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         for (size_t i = 0; i < objs.size(); i++) {
             Vec3 p;
             if (!targetable(int(i), friendly) || !scene.objectPosition(int(i), p)) continue;
-            l.push_back({length(p - player.position()), int(i)});
+            const float distance = length(p - player.position());
+            // The original rebuilds each selectable radar list from contacts inside +0x730.
+            if (!setup.net && distance > radarRange) continue;
+            l.push_back({distance, int(i)});
         }
         std::sort(l.begin(), l.end());
         return l;
@@ -1401,6 +1450,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     };
     auto pickTarget = [&]() {  // Target At Reticle
         if (!canUseTargeting()) return;
+        const WeaponDef* weapon = combat.selectedPlayerWeapon();
+        if (!setup.net && weapon && (weapon->guidedMissile() || weapon->guidedMortar())) return;
         Vec3 eye, dir;
         reticleRay(eye, dir);
         const Vec3 end = eye + dir * 800.f;
@@ -1408,10 +1459,16 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         const int object = scene.raycast(eye, end, player.object(), fraction);
         if (visibleTarget(object) && fraction <= scene.terrainRay(eye, end)) selectTarget(object, true);
     };
-    auto cycleTarget = [&](int step, bool friendly) {  // Target Cycle (+1) / Previous Target (-1); 0: the first (nearest)
+    bool cycleFriendly = false;
+    auto cycleTarget = [&](int step, bool friendly = false) {
         if (!canUseTargeting()) return;
-        auto l = contacts(friendly);
-        if (l.empty()) return;
+        // FUN_10114210 keeps the radar list chosen by Target Enemy or Target Friendly for both cycle keys.
+        auto l = contacts(step != 0 && !setup.net ? cycleFriendly : friendly);
+        if (l.empty()) {
+            if (step == 0 && !setup.net) selectTarget(-1);
+            return;
+        }
+        if (step == 0) cycleFriendly = friendly;
         const int count = int(l.size());
         const auto current = std::find_if(l.begin(), l.end(), [&](const auto& contact) { return contact.second == userTarget; });
         int next = step < 0 ? count - 1 : 0;
@@ -1431,8 +1488,8 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     auto updateScripts = [&](float dt) {
         validateTarget();
         // FUN_100b9fe0 raises event 27 when the player's selected-target flag becomes set.
-        if (userTarget >= 0 && userTarget != previousScriptTarget)
-            scripts.unitSignal(userTarget, EV_USER_TARGETED);
+        if (!setup.net && userTarget >= 0 && userTarget != previousScriptTarget)
+            scripts.unitSignal(userTarget, EV_TARGETED_BY_USER);
         previousScriptTarget = userTarget;
         scripts.update(dt);
     };
@@ -1492,7 +1549,6 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     HudDisplay hudDisplay = HudDisplay::Full;
     static constexpr uint32_t hudPalette[] = {0xffffffffu, 0xfff003ffu, 0x0337ffffu, 0xd20004ffu, 0x32ff03ffu, 0x000000ffu, 0xd77400ffu};
     int hudColor = 4;
-    int radarRange = 300;
     auto cycleRadar = [&]() {
         if (!combat.sensorsOk(player.object())) return;
         radarRange = radarRange < 400 ? radarRange + 50 : 50;
@@ -1507,8 +1563,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         for (int i = 0; i < 26; ++i) {
             float p[3];
             if (!scripts.checkpointPosition(i, p)) continue;
-            marks.push_back({Vec3(p[0], p[1], p[2]), 0xffd36affu, scripts.checkpoints[i].label,
-                             scripts.selectedCheckpoint == i, i});
+            const auto& checkpoint = scripts.checkpoints[i];
+            marks.push_back({Vec3(p[0], p[1], p[2]), checkpoint.reached ? 0x2fa6ffffu : 0xffd36affu,
+                             checkpoint.label, scripts.selectedCheckpoint == i, i});
         }
         const auto& objects = scene.mission().objects;
         const bool canTrackHostiles = combat.sensorsOk(player.object()) && !combat.radarJammed(player.object());
@@ -1677,18 +1734,20 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
     };
     auto updateRails = [&](float dt) {
         for (auto& [obj, r] : world.rails) {
-            if (r.dir == 0 || r.speed <= 0.f || !world.isAlive(obj)) continue;
+            if (r.dir == 0 || r.throttle <= 0.f || !world.isAlive(obj)) continue;
             // Only elevators clamp the step to 0.06 s (FUN_100740a0).
-            const float step = r.speed * (scene.mission().objects[size_t(obj)].type == 0x60 ? std::min(dt, 0.06f) : dt);
-            const Vec3 d = r.pts[size_t(r.target)] - r.pos;
-            const float len = length(d);
-            if (len <= step) {
-                r.pos = r.pts[size_t(r.target)], r.cur = r.target;
+            const float elapsed = scene.mission().objects[size_t(obj)].type == 0x60 ? std::min(dt, 0.06f) : dt;
+            float step = r.throttle * world.railTopSpeed(obj) * elapsed;
+            const Vec3 delta = r.pts[size_t(r.target)] - r.pos;
+            // FUN_10073d10 advances the node using the largest axis, then moves along the normalized segment.
+            const float remaining = std::max({std::abs(delta.x), std::abs(delta.y), std::abs(delta.z)});
+            if (remaining <= step) {
+                step = remaining;
+                r.cur = r.target;
                 r.target += r.dir;
                 if (--r.count < 1 || r.target < 0 || r.target >= int(r.pts.size())) r.dir = 0;
-            } else {
-                r.pos += d * (step / len);
             }
+            r.pos += step > 1e-5f ? normalize(delta) * step : delta;
             scene.setObjectPosition(obj, r.pos);
             if (r.dir == 0) scripts.unitSignal(obj, EV_PATH_END);  // FUN_10073d10 sets brain +0xd0 bit 1.
             if (getenv("HG2_AUTODBG")) SDL_Log("rail %d: point %d -> %d (%d left) at %.0f,%.0f,%.0f", obj, r.cur, r.target, r.count, r.pos.x, r.pos.y, r.pos.z);
@@ -1807,6 +1866,22 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             Vec3 mz, aim;
             aimPoint(mz, aim);
             Mat4 vp = fp.view * fp.proj;
+            auto directionCue = [&](float x, float y, float depth, float extent, uint32_t color) {
+                // Behind the cockpit, point to the shorter turn. For a visible direction outside the
+                // viewport, use the horizontal or vertical edge closest to the projection.
+                const bool horizontal = (depth <= 0.f && !space) || std::abs(x) >= std::abs(y);
+                const float side = (horizontal ? x : -y) >= 0.f ? 1.f : -1.f;
+                const float cx = W * (0.5f + (horizontal ? side * extent : 0.f));
+                const float cy = H * (0.5f + (horizontal ? 0.f : side * extent));
+                for (int i = 0; i < 4; ++i) {
+                    const float along = i * 2.f * s * side;
+                    const float across = (3 - i) * 2.f * s;
+                    for (float offset : {-across, across}) {
+                        hud.rect(cx + (horizontal ? along : offset) - s,
+                                 cy + (horizontal ? offset : along) - s, 2.f * s, 2.f * s, color);
+                    }
+                }
+            };
             float x = aim.x * vp.m[0][0] + aim.y * vp.m[1][0] + aim.z * vp.m[2][0] + vp.m[3][0];
             float y = aim.x * vp.m[0][1] + aim.y * vp.m[1][1] + aim.z * vp.m[2][1] + vp.m[3][1];
             float w = aim.x * vp.m[0][3] + aim.y * vp.m[1][3] + aim.z * vp.m[2][3] + vp.m[3][3];
@@ -1834,7 +1909,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 float tx = tq.x * vp.m[0][0] + tq.y * vp.m[1][0] + tq.z * vp.m[2][0] + vp.m[3][0];
                 float ty = tq.x * vp.m[0][1] + tq.y * vp.m[1][1] + tq.z * vp.m[2][1] + vp.m[3][1];
                 float tw = tq.x * vp.m[0][3] + tq.y * vp.m[1][3] + tq.z * vp.m[2][3] + vp.m[3][3];
-                if (tw > 0.1f) {
+                const bool inView = tw > 0.1f && std::abs(tx) < tw && std::abs(ty) < tw;
+                if (!setup.net && !inView) directionCue(tx, ty, tw, 0.38f, red);
+                if (inView || (setup.net && tw > 0.1f)) {
                     float sx = (tx / tw * 0.5f + 0.5f) * W, sy = (0.5f - ty / tw * 0.5f) * H, b = 18 * s, t = 2 * s, l = 7 * s;
                     for (int cx : {-1, 1})
                         for (int cy : {-1, 1}) {
@@ -1842,9 +1919,44 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                             hud.rect(cx < 0 ? ex : ex - l, ey - t * 0.5f, l, t, red);
                             hud.rect(ex - t * 0.5f, cy < 0 ? ey : ey - l, t, l, red);
                         }
-                    char tb[48];
-                    snprintf(tb, sizeof tb, "%.0f m", length(tq - player.position()));
-                    hud.text(sx + b + 4 * s, sy - 6 * s, tb, red, 0.8f * s);
+                    const Vec3 relativePosition = tq - player.position();
+                    const float distance = length(relativePosition);
+                    const int fireControl = combat.fireControl(player.object());
+                    if (setup.net || fireControl >= -1) {
+                        char text[48];
+                        snprintf(text, sizeof text, "%.0f m", distance);
+                        const WeaponDef* weapon = combat.selectedPlayerWeapon();
+                        uint32_t rangeColor = red;
+                        if (!setup.net && weapon && distance >= weapon->minRange && distance <= weapon->maxRange)
+                            rangeColor = green;
+                        const float labelX = sx + b + 4 * s;
+                        hud.text(labelX, sy - 6 * s, text, rangeColor, 0.8f * s);
+                        if (!setup.net && fireControl >= 0 && distance > 1.f) {
+                            const Vec3 targetVelocity = combat.velocity(userTarget);
+                            const Vec3 relativeVelocity = targetVelocity - combat.velocity(player.object());
+                            const float closingSpeed = dot(relativeVelocity, relativePosition) * (-3.6f / distance);
+                            snprintf(text, sizeof text, "%+.0f km/h", closingSpeed);
+                            hud.text(labelX, sy + 8 * s, text, instrument, 0.75f * s);
+                            if (fireControl >= 3 && combat.damageable(userTarget)) {
+                                snprintf(text, sizeof text, "%.0f%% ARMOR", 100.f * combat.health(userTarget));
+                                hud.text(labelX, sy + 22 * s, text, instrument, 0.75f * s);
+                            }
+                            const float targetSpeed = length(targetVelocity);
+                            if (fireControl >= 2 && !space && weapon && !weapon->beam() && !weapon->guidedMissile() &&
+                                !weapon->indirectLauncher() && weapon->type != 2 && weapon->velocity > 0.f &&
+                                targetSpeed > 0.1f && targetSpeed <= 60.f && distance <= weapon->maxRange) {
+                                const Vec3 lead = tq + targetVelocity * (length(tq - mz) / weapon->velocity * 1.25f);
+                                auto component = [&](int c) { return lead.x * vp.m[0][c] + lead.y * vp.m[1][c] + lead.z * vp.m[2][c] + vp.m[3][c]; };
+                                const float lw = component(3);
+                                if (lw > 0.1f) {
+                                    const float lx = (component(0) / lw * 0.5f + 0.5f) * W;
+                                    const float ly = (0.5f - component(1) / lw * 0.5f) * H;
+                                    hud.rect(lx - 4 * s, ly - 0.5f * s, 8 * s, s, instrument);
+                                    hud.rect(lx - 0.5f * s, ly - 4 * s, s, 8 * s, instrument);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // status panel
@@ -1928,24 +2040,25 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 float fx = -d.x * sy2 - d.z * cy, rxl = d.z * sy2 - d.x * cy;
                 float u = rxl / range * R, v = -fx / range * R, mm = std::max(std::fabs(u), std::fabs(v));
                 if (mm > R - 4 * s) u *= (R - 4 * s) / mm, v *= (R - 4 * s) / mm;
-                hud.frame(rx + u - 4 * s, ry + v - 4 * s, 8 * s, 8 * s, amber, s);
-                const std::string& label = scripts.checkpoints[size_t(scripts.selectedCheckpoint)].label;
+                const auto& checkpoint = scripts.checkpoints[size_t(scripts.selectedCheckpoint)];
+                const uint32_t navColor = checkpoint.reached && !setup.net ? 0x2fa6ffffu : amber;
+                hud.frame(rx + u - 4 * s, ry + v - 4 * s, 8 * s, 8 * s, navColor, s);
+                const std::string& label = checkpoint.label;
                 float dist = space ? length(d) : std::hypot(d.x, d.z);
                 snprintf(buf, sizeof buf, "%s  %.0f m", label.c_str(), std::floor(dist));
                 goalsRight = std::min(goalsRight, W - hud.textWidth(buf, s) - 8 * s);
-                hud.text(goalsRight, ry + R + 24 * s, buf, amber, s);
-                Vec3 mk = nav + Vec3(0, 6, 0);
-                Mat4 vp2 = fp.view * fp.proj;
-                float x = mk.x * vp2.m[0][0] + mk.y * vp2.m[1][0] + mk.z * vp2.m[2][0] + vp2.m[3][0];
-                float y = mk.x * vp2.m[0][1] + mk.y * vp2.m[1][1] + mk.z * vp2.m[2][1] + vp2.m[3][1];
-                float w = mk.x * vp2.m[0][3] + mk.y * vp2.m[1][3] + mk.z * vp2.m[2][3] + vp2.m[3][3];
-                if (w > 0.1f) {
-                    float sx = (x / w * 0.5f + 0.5f) * W, sy = (0.5f - y / w * 0.5f) * H;
-                    if (sx > 0 && sx < W && sy > 0 && sy < H) {
-                        float c = 8 * s;
-                        hud.frame(sx - c, sy - c, 2 * c, 2 * c, amber, 2 * s);
-                        hud.text(sx - hud.textWidth(label, 0.8f * s) * 0.5f, sy + c + 2 * s, label, amber, 0.8f * s);
-                    }
+                hud.text(goalsRight, ry + R + 24 * s, buf, navColor, s);
+                const Vec3 mark = nav + Vec3(0, 6, 0);
+                const float nx = mark.x * vp.m[0][0] + mark.y * vp.m[1][0] + mark.z * vp.m[2][0] + vp.m[3][0];
+                const float ny = mark.x * vp.m[0][1] + mark.y * vp.m[1][1] + mark.z * vp.m[2][1] + vp.m[3][1];
+                const float nw = mark.x * vp.m[0][3] + mark.y * vp.m[1][3] + mark.z * vp.m[2][3] + vp.m[3][3];
+                if (nw > 0.1f && std::abs(nx) < nw && std::abs(ny) < nw) {
+                    const float sx = (nx / nw * 0.5f + 0.5f) * W, sy = (0.5f - ny / nw * 0.5f) * H;
+                    const float c = 8 * s;
+                    hud.frame(sx - c, sy - c, 2 * c, 2 * c, navColor, 2 * s);
+                    hud.text(sx - hud.textWidth(label, 0.8f * s) * 0.5f, sy + c + 2 * s, label, navColor, 0.8f * s);
+                } else if (!setup.net && hudDisplay == HudDisplay::Full) {
+                    directionCue(nx, ny, nw, 0.31f, navColor);
                 }
             }
             // squad mates: name and armour
@@ -2756,6 +2869,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             ai.update(1.f / 30.f);
             updateFlyers(1.f / 30.f);
             combat.update(1.f / 30.f);
+            if (!setup.net) ai.updatePlayerContacts(float(radarRange));
             particles.setWind(world.windV, world.gust);
             particles.setViewer(frameParams().eye);
             particles.update(1.f / 30.f);
@@ -3183,12 +3297,12 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
                 if (chase && cmd(Cmd::RadarZoom)) cycleRadar();
                 if (cmd(Cmd::HudDisplay)) hudDisplay = HudDisplay((int(hudDisplay) + 1) % 3);
                 if (cmd(Cmd::HudColor)) hudColor = (hudColor + 1) % int(sizeof hudPalette / sizeof hudPalette[0]);
-                if (cmd(Cmd::ActiveRadarConfig) && chase) combat.setActiveSensors(player.object(), !combat.activeSensors(player.object()));
+                if (cmd(Cmd::ActiveRadarConfig) && chase) setSquadRadar(!combat.activeSensors(player.object()));
                 // targeting (FUN_10114210)
                 if (cmd(Cmd::TargetAtReticle)) pickTarget();
                 if (cmd(Cmd::TargetingOff)) selectTarget(-1);
-                if (cmd(Cmd::TargetCycle)) cycleTarget(1, false);
-                if (cmd(Cmd::PreviousTarget)) cycleTarget(-1, false);
+                if (cmd(Cmd::TargetCycle)) cycleTarget(1);
+                if (cmd(Cmd::PreviousTarget)) cycleTarget(-1);
                 if (cmd(Cmd::NearestEnemy)) cycleTarget(0, false);
                 if (cmd(Cmd::TargetFriendly)) cycleTarget(0, true);
             }
@@ -3339,7 +3453,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
             } else {
                 audio->setListener(cam.pos, std::atan2(-cam.forward().x, -cam.forward().z));
             }
-            audio->update();
+            audio->update(dt);
             updateAmbient();  // EAR moves its events every frame (FUN_1012e708)
         }
         validateTarget();
@@ -3365,10 +3479,9 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         if (setLaserNav && laserAvailable && !laserHits.empty()) {
             const Vec3 p = laserHits.front();
             laserHits.pop_front();
-            // FUN_1010a070 uses the oldest available hit and updates the named ALPHA checkpoint in slot 16.
+            // FUN_1010a070 updates ALPHA in slot 16. The player can cycle to it with Next Nav Point.
             constexpr int alpha = 16;
-            scripts.checkpoints[alpha] = {true, {p.x, p.y, p.z}, -1, "ALPHA", true};
-            scripts.selectCheckpoint(alpha);
+            scripts.checkpoints[alpha] = {true, {p.x, p.y, p.z}, -1, "ALPHA", true, false, 16.f};
             banner = "LASER NAV POINT SET", bannerUntil = scripts.time() + 2.f;
             if (getenv("HG2_DEBUG")) SDL_Log("laser nav point %d (%s) at %.1f %.1f %.1f", alpha, "ALPHA", p.x, p.y, p.z);
         }
@@ -3408,6 +3521,7 @@ static MissionResult play(AppContext& app, const MissionSetup& setup, const Test
         sendNetworkShot(shot, fmz, faim);
         netStep(dt);
         combat.update(dt);
+        if (!setup.net) ai.updatePlayerContacts(float(radarRange));
         particles.setWind(world.windV, world.gust);
         const FrameParams vf = frameParams();
         particles.setViewer(vf.eye);

@@ -25,13 +25,13 @@ public:
     // Positional when `at` is given, otherwise centred. Returns false if the sound can't be found. Levels and ranges
     // are the sound's own (Sounds.lst); `volume` scales the level, `range` is ignored.
     bool play(const std::string& wav, float volume = 1.f, const Vec3* at = nullptr, float range = 300.f);
-    void queueDialog(const std::string& wav);  // played one after another
+    void queueDialog(const std::string& wav, float postDelay);  // gap in seconds after each line
     void flushDialog();                         // drop queued and playing dialog
     // Looping sounds (engines): returns a handle or -1; volume 0 keeps the loop silent.
     int startLoop(const std::string& wav, float volume);
     void setLoop(int handle, float volume, const Vec3* at = nullptr, float range = 300.f);
     void stopLoop(int handle);
-    void update();
+    void update(float dt = 0.f);
     bool ok() const { return stream_ != nullptr; }
     std::atomic<float> masterVolume{0.8f};
     float musicVolume = 0.5f;
@@ -121,7 +121,9 @@ private:
     std::atomic<bool> effectsPaused_{false};
     std::vector<Voice> voices_;
     std::unordered_map<std::string, std::shared_ptr<Clip>> cache_;
-    std::deque<std::string> dialog_;
+    struct DialogLine { std::string wav; float postDelay; };
+    std::deque<DialogLine> dialog_;
+    float dialogDelay_ = 0.f;
     Vec3 listener_;
     float yaw_ = 0;
 };

@@ -28,7 +28,7 @@ public:
     // MissionOver(code[, delay]): 1 success, 0 failure, 2 alternate outcome (MSN's third mission id).
     virtual void missionOver(int result, float delay) { (void)result, (void)delay; }
     virtual void objectiveStatus(int objective, int status) { (void)objective, (void)status; }
-    virtual void playSound(const std::string& wav, bool global) { (void)wav, (void)global; }
+    virtual void playSound(const std::string&, int, bool) {}
     virtual bool unitPosition(int unit, float out[3]) { (void)unit, (void)out; return false; }
     virtual bool unitOrientation(int unit, float degrees[3]) { (void)unit; (void)degrees; return false; }
     bool unitAtCheckpoint(int unit, const float position[3], float radius, bool includeAltitude);
@@ -49,7 +49,7 @@ public:
     virtual void unitNotifyRange(int, float) {}
     virtual void unitAutoPilot(int) {}
     virtual void userControl(bool) {}
-    virtual void queueDialog(const std::string&) {}
+    virtual void queueDialog(const std::string&, float) {}
     virtual void flushDialog() {}
     // GetUnitStatus (UNIT_INFO): [0] external view, [1] posture (0 prone, 1 stand, 2 kneel, 3 skates),
     // [2] active radar, [3] targeting flag, [4] targeting someone, [5] state byte.
@@ -57,8 +57,8 @@ public:
     virtual void lockForwardStick(int unit, bool on) { (void)unit, (void)on; }
     virtual void setHitpoints(int unit, int hp) { (void)unit, (void)hp; }
     virtual void setInvincible(int unit, bool on) { (void)unit, (void)on; }
-    // Unit relations for script references 1 (enemy in notify range), 2 (friend in range), 3 (focus),
-    // 5 (attacker / target), 7..0x17 (the user's squad mates). -1 if none.
+    // Unit relations for script references 1 (nearest enemy), 2 (nearest friend), 3 (focus),
+    // and 5 (attacker). References 7..0x11 name squad pilots, 0x12..0x17 specify squad slots.
     virtual int unitRelation(int unit, int ref) { (void)unit, (void)ref; return -1; }
     // Brain settings and orders without a dedicated hook ("visibility", "friendRange", "canTarget", "autoScan",
     // "movementMode", "standingMode", "forward", "backward", "pausePath", "combatTactic", "nonCombatTactic",
@@ -97,6 +97,7 @@ public:
     void missionSignal(int sig);
     void worldSignal(int sig);
     void setTimer(ScriptVM& vm, float seconds, int sig);
+    void setTimer(ScriptVM& vm, int ticks, int sig);
 
     float timeStep() override { return dt_; }
     void log(const std::string& s) override;
@@ -119,6 +120,7 @@ public:
         int unit = -1;
         std::string label;
         bool userPlaced = false;
+        bool reached = false;
         float radius = 0;
         int reachSignal = -1;
         int recipient = -1;
@@ -192,7 +194,7 @@ private:
     std::map<ScriptVM*, Focus> focus_;
     bool fadeHold_ = false;
     std::map<int, std::string> messages_;
-    struct Timer { ScriptVM* vm; float at; int sig; };
+    struct Timer { ScriptVM* vm; float secondsLeft; int sig; int ticks = 0; };
     std::vector<Timer> timers_;
     ScriptVM* current_ = nullptr;
     float time_ = 0, dt_ = 1.f / 30.f;

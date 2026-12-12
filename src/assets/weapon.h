@@ -32,6 +32,9 @@ struct WeaponDef {
     bool mortar() const {
         return family ? family == 0xbc || family == 0xbd : classId == 0xe2;
     }
+    bool guidedMissile() const { return trailEffect >= 70 && trailEffect <= 72; }
+    bool guidedMortar() const { return classId == 0xe2 && (name == "LGM" || name == "HGM"); }
+    bool indirectLauncher() const { return classId == 0xe2 || classId == 0xda || classId == 0xdb; }
 };
 
 bool parseWeaponDef(const uint8_t* data, size_t size, WeaponDef& out);  // token stream, without the master table's class

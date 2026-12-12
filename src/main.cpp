@@ -228,6 +228,7 @@ int main(int argc, char** argv) {
     }
     SDL_Log("GPU driver: %s", app.r.driverName());
     app.r.setSamples(app.offscreen ? 1 : app.settings.msaa);
+    app.r.setTrilinear(app.settings.trilinear);
     if (!app.offscreen && app.audio.init(app.fs)) {
         app.audioOk = true;
         app.applyVolumes();

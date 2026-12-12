@@ -100,31 +100,34 @@ bool Settings::load(const std::string& path) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
-        std::string k = line.substr(0, eq);
-        const char* value = line.c_str() + eq + 1;
-        if (k == "data") {
+        const std::string key = line.substr(0, eq);
+        const std::string value = line.substr(eq + 1);
+        if (key == "data") {
             dataDir = value;
             continue;
         }
-        if (k == "bind" || (k == "bindings" && std::string_view(value) == "empty")) {
+        if (key == "bind" || (key == "bindings" && value == "empty")) {
             if (!bindings.loaded()) bindings.beginLoad();
-            if (k == "bind") bindings.loadLine(value);
+            if (key == "bind") bindings.loadLine(value);
             continue;
         }
         char* end = nullptr;
-        const double v = std::strtod(value, &end);
-        if (end == value || !std::isfinite(v)) continue;
-        if (k == "effects") effects = float(std::clamp(v, 0.0, 1.0));
-        else if (k == "dialog") dialog = float(std::clamp(v, 0.0, 1.0));
-        else if (k == "music") music = float(std::clamp(v, 0.0, 1.0));
-        else if (k == "shell") shell = float(std::clamp(v, 0.0, 1.0));
-        else if (k == "external") externalView = v != 0;
-        else if (k == "invert") invertMouse = v != 0;
-        else if (k == "particles") particles = int(std::clamp(v, 0.0, 2.0));
-        else if (k == "fullscreen") fullscreen = v != 0;
-        else if (k == "msaa") msaa = v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 1;
-        else if (k == "moviefilter") movieFilter = int(std::clamp(v, 0.0, 2.0));
-        else if (k == "movie43") movie43 = v != 0;
+        const float v = std::strtof(value.c_str(), &end);
+        if (end == value.c_str() || !std::isfinite(v)) continue;
+        while (*end == ' ' || *end == '\t' || *end == '\r') ++end;
+        if (*end) continue;
+        if (key == "effects") effects = std::clamp(v, 0.f, 1.f);
+        else if (key == "dialog") dialog = std::clamp(v, 0.f, 1.f);
+        else if (key == "music") music = std::clamp(v, 0.f, 1.f);
+        else if (key == "shell") shell = std::clamp(v, 0.f, 1.f);
+        else if (key == "external") externalView = v != 0;
+        else if (key == "invert") invertMouse = v != 0;
+        else if (key == "particles") particles = int(std::clamp(v, 0.f, 2.f));
+        else if (key == "fullscreen") fullscreen = v != 0;
+        else if (key == "trilinear") trilinear = v != 0;
+        else if (key == "msaa") msaa = v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 1;
+        else if (key == "moviefilter") movieFilter = int(std::clamp(v, 0.f, 2.f));
+        else if (key == "movie43") movie43 = v != 0;
     }
     return true;
 }
@@ -133,7 +136,7 @@ bool Settings::save(const std::string& path) const {
     std::ostringstream f;
     f << "effects=" << effects << "\ndialog=" << dialog << "\nmusic=" << music << "\nshell=" << shell << "\nexternal=" << externalView
       << "\ninvert=" << invertMouse << "\nparticles=" << particles << "\nfullscreen=" << fullscreen
-      << "\nmsaa=" << msaa << "\nmoviefilter=" << movieFilter << "\nmovie43=" << movie43 << "\n";
+      << "\ntrilinear=" << trilinear << "\nmsaa=" << msaa << "\nmoviefilter=" << movieFilter << "\nmovie43=" << movie43 << "\n";
     if (!dataDir.empty()) f << "data=" << dataDir << "\n";
     if (bindings.list.empty()) f << "bindings=empty\n";
     for (const std::string& b : bindings.serialize()) f << "bind=" << b << "\n";
@@ -499,6 +502,7 @@ void Shell::discardOptionEdits() {
         app_.settings.particles = optionsBefore_.particles;
         app_.settings.fullscreen = optionsBefore_.fullscreen;
         app_.settings.msaa = optionsBefore_.msaa;
+        app_.settings.trilinear = optionsBefore_.trilinear;
         app_.settings.movieFilter = optionsBefore_.movieFilter;
         app_.settings.movie43 = optionsBefore_.movie43;
     } else if (scr_ == Scr::Controls && bindEditing_) {
@@ -578,9 +582,12 @@ void Shell::graphicsOptions() {
                [&] { app_.settings.movieFilter = (app_.settings.movieFilter + 1) % 3; });
         option(220, "MOVIE SCREEN", app_.settings.movie43 ? "4:3 (ORIGINAL)" : "FILL WINDOW",
                [&] { app_.settings.movie43 = !app_.settings.movie43; });
+        option(270, "TRILINEAR FILTERING", app_.settings.trilinear ? "ON" : "OFF",
+               [&] { app_.settings.trilinear = !app_.settings.trilinear; });
     }
     if (ui_.clicked(b + "accept")) {
         app_.r.setSamples(app_.settings.msaa);
+        app_.r.setTrilinear(app_.settings.trilinear);
         SDL_SetWindowFullscreen(app_.win, app_.settings.fullscreen);
         app_.settings.save(app_.prefDir + "settings.cfg");
         go(Scr::Options);
@@ -3050,7 +3057,7 @@ void Shell::instantAction() {
 
 // ---------------------------------------------------------------- saves
 void Shell::loadInstantSetup() {
-    std::ifstream file(app_.prefDir + "instant-action.txt");
+    std::ifstream file(std::filesystem::u8path(app_.prefDir + "instant-action.txt"));
     int version, waves;
     std::string arena;
     if (!(file >> version >> waves >> std::quoted(arena)) || version != 1) return;
@@ -3116,7 +3123,7 @@ void Shell::autosave(char kind, const std::string& resume) {
 
 void Shell::loadRoster() {
     roster_.clear();
-    std::ifstream f(app_.prefDir + "pilots.txt");
+    std::ifstream f(std::filesystem::u8path(app_.prefDir + "pilots.txt"));
     std::string line;
     CampaignPilot* p = nullptr;
     while (std::getline(f, line)) {
